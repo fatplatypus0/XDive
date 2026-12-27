@@ -62,10 +62,11 @@ windows = { version = "0.58", features = [
 ] }
 windows-core = "0.58"
 # Linux X11 backend (Phase 1 stub — only compiled on target_os="linux")
-x11rb = { version = "0.13", features = ["allow-unsafe-code", "xfixes", "xtest", "randr", "xinerama", "shm"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "xfixes", "xtest", "randr", "xinerama", "shm", "shape", "xkb"] }
 atspi = { version = "0.23" }
 xdg = "2.5"
 dirs = "5.0"
+libc = "0.2"
 
 buadive-core = { path = "crates/buadive-core" }
 buadive-uia = { path = "crates/buadive-uia" }

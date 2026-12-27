@@ -25,3 +25,4 @@ x11rb.workspace = true
 atspi.workspace = true
 xdg.workspace = true
 dirs.workspace = true
+libc.workspace = true

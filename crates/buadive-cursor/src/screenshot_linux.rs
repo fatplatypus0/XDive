@@ -311,7 +311,7 @@ pub fn capture_snippet_sized(
     })
 }
 
-// X11 capture: XGetImage / MIT-SHM. Phase 1 uses XGetImage simple; Phase 4 upgrades to SHM.
+// X11 capture: MIT-SHM fast path + XGetImage fallback. Phase 4 real SHM + software resize.
 pub(crate) fn capture_scaled_bgra(
     _target_xid: Option<u32>,
     left: i32,
@@ -321,46 +321,17 @@ pub(crate) fn capture_scaled_bgra(
     out_w: i32,
     out_h: i32,
 ) -> Result<Vec<u8>> {
-    // Try X11 connection
-    let (conn, screen_num) = x11rb::connect(None).context("X11 connect failed — is DISPLAY set? (Wayland not supported, choose Xorg)")?;
-    let screen = &conn.setup().roots[screen_num];
-    let root = screen.root;
-
-    // Use XGetImage via xproto::get_image
-    use x11rb::protocol::xproto::{get_image, ImageFormat};
-    let reply = get_image(&conn, ImageFormat::Z_PIXMAP, root, left as i16, top as i16, width as u16, height as u16, u32::MAX)
-        .context("x11 get_image request failed")?
-        .reply()
-        .context("x11 get_image reply failed")?;
-
-    // reply.data is BGRA or BGRX depending on depth. Assume 24/32 bit.
-    // Need to expand to BGRA vec of width*height*4.
-    // x11rb returns data as padded to 32-bit per pixel for 24 depth.
-    let bpp = (reply.depth as usize + 7) / 8; // rough
-    // Simpler: reply.data length should be width*height*4 for 32-bit
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-    if reply.data.len() == (width * height * 4) as usize {
-        bgra.extend_from_slice(&reply.data);
-    } else if reply.data.len() == (width * height * 3) as usize {
-        // 24-bit BGR -> expand to BGRA
-        for chunk in reply.data.chunks_exact(3) {
-            bgra.extend_from_slice(chunk);
-            bgra.push(255);
+    // Try SHM fast path first; fallback to plain GetImage on any error (remote display, Xephyr without SHM, etc.)
+    let bgra = match try_capture_bgra_shm(left, top, width, height) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::debug!("SHM capture failed, falling back to XGetImage: {e:#}");
+            capture_bgra_via_get_image(left, top, width, height)?
         }
-    } else {
-        // Fallback: treat as BGRX with padding
-        // Try to interpret as 32-bit
-        let expected = (width * height * 4) as usize;
-        if reply.data.len() >= expected {
-            bgra.extend_from_slice(&reply.data[..expected]);
-        } else {
-            anyhow::bail!("XGetImage returned unexpected data len {} for {}x{} depth {}", reply.data.len(), width, height, reply.depth);
-        }
-    }
+    };
 
-    // Downscale if needed (X11 has no hardware StretchBlt; do software)
+    // Downscale if needed (X11 has no hardware StretchBlt; do software via image crate)
     if width != out_w || height != out_h {
-        // Convert BGRA -> RgbaImage, resize, then back to BGRA
         let mut rgba = Vec::with_capacity(bgra.len());
         for chunk in bgra.chunks_exact(4) {
             rgba.push(chunk[2]); // R
@@ -370,7 +341,9 @@ pub(crate) fn capture_scaled_bgra(
         }
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
             ImageBuffer::from_raw(width as u32, height as u32, rgba).ok_or_else(|| anyhow!("failed to build capture image"))?;
-        let resized = image::imageops::resize(&img, out_w as u32, out_h as u32, image::imageops::FilterType::Triangle);
+        // Choose filter based on scale factor: Triangle for downscale > 0.5, else Lanczos3 for quality, Nearest for tiny
+        let filter = if width > out_w * 2 { image::imageops::FilterType::Lanczos3 } else { image::imageops::FilterType::Triangle };
+        let resized = image::imageops::resize(&img, out_w as u32, out_h as u32, filter);
         let mut out_bgra = Vec::with_capacity((out_w * out_h * 4) as usize);
         for px in resized.pixels() {
             out_bgra.push(px[2]); // B
@@ -380,9 +353,102 @@ pub(crate) fn capture_scaled_bgra(
         }
         return Ok(out_bgra);
     }
+    Ok(bgra)
+}
 
-    // Ensure BGRA ordering (x11rb returns BGRX with B,G,R,X)? Already BGRA-ish.
-    // Our earlier loop assumed BGRA input; keep as is for now.
+fn capture_bgra_via_get_image(left: i32, top: i32, width: i32, height: i32) -> Result<Vec<u8>> {
+    let (conn, screen_num) = x11rb::connect(None).context("X11 connect failed — is DISPLAY set? (Wayland not supported, choose Xorg)")?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    use x11rb::protocol::xproto::{get_image, ImageFormat};
+    let reply = get_image(&conn, ImageFormat::Z_PIXMAP, root, left as i16, top as i16, width as u16, height as u16, u32::MAX)
+        .context("x11 get_image request failed")?
+        .reply()
+        .context("x11 get_image reply failed")?;
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    if reply.data.len() == (width * height * 4) as usize {
+        bgra.extend_from_slice(&reply.data);
+    } else if reply.data.len() == (width * height * 3) as usize {
+        for chunk in reply.data.chunks_exact(3) {
+            bgra.extend_from_slice(chunk);
+            bgra.push(255);
+        }
+    } else {
+        let expected = (width * height * 4) as usize;
+        if reply.data.len() >= expected {
+            bgra.extend_from_slice(&reply.data[..expected]);
+        } else {
+            anyhow::bail!("XGetImage returned unexpected data len {} for {}x{} depth {}", reply.data.len(), width, height, reply.depth);
+        }
+    }
+    Ok(bgra)
+}
+
+fn try_capture_bgra_shm(left: i32, top: i32, width: i32, height: i32) -> Result<Vec<u8>> {
+    use x11rb::protocol::shm;
+    use x11rb::protocol::xproto::ImageFormat;
+    let (conn, screen_num) = x11rb::connect(None).context("X11 connect failed")?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+
+    // Query SHM extension
+    let shm_version = shm::query_version(&conn)?.reply().context("SHM query_version reply failed")?;
+    if shm_version.shared_pixmaps == 0 && shm_version.major_version == 0 {
+        anyhow::bail!("SHM extension not available (version 0)");
+    }
+
+    let bytes_per_pixel = 4usize;
+    let size = (width as usize).checked_mul(height as usize).and_then(|v| v.checked_mul(bytes_per_pixel)).ok_or_else(|| anyhow!("capture size overflow"))?;
+    if size == 0 { anyhow::bail!("zero-sized capture"); }
+
+    // Allocate SysV shared memory segment
+    let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, size, libc::IPC_CREAT | 0o600) };
+    if shmid == -1 {
+        anyhow::bail!("shmget failed: {}", std::io::Error::last_os_error());
+    }
+    // Ensure cleanup on exit
+    struct ShmGuard(i32);
+    impl Drop for ShmGuard {
+        fn drop(&mut self) {
+            unsafe { libc::shmctl(self.0, libc::IPC_RMID, std::ptr::null_mut()); }
+        }
+    }
+    let _guard_rmid = ShmGuard(shmid);
+    let shmaddr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+    if shmaddr as isize == -1 {
+        anyhow::bail!("shmat failed: {}", std::io::Error::last_os_error());
+    }
+    struct ShmatGuard(*mut libc::c_void);
+    impl Drop for ShmatGuard {
+        fn drop(&mut self) { unsafe { libc::shmdt(self.0); } }
+    }
+    let _guard_shmat = ShmatGuard(shmaddr);
+
+    // Mark segment for removal immediately (server still holds reference via attach)
+    // Keep shmid alive via guard; kernel will free when both detach.
+
+    let seg = conn.generate_id()?;
+    shm::attach(&conn, seg, shmid as u32, false)?.check().context("shm attach failed (maybe remote display or permission)")?;
+
+    struct DetachGuard<'a, C: x11rb::connection::RequestConnection> { conn: &'a C, seg: x11rb::protocol::shm::Seg }
+    impl<'a, C: x11rb::connection::RequestConnection> Drop for DetachGuard<'a, C> {
+        fn drop(&mut self) { let _ = shm::detach(self.conn, self.seg); }
+    }
+    let _detach_guard = DetachGuard { conn: &conn, seg };
+
+    // Issue SHM GetImage: server writes directly into our shared segment
+    shm::get_image(&conn, root, left as i16, top as i16, width as u16, height as u16, u32::MAX, ImageFormat::Z_PIXMAP as u8, seg, 0)?.reply().context("shm get_image reply failed")?;
+    // Data is now in shmaddr
+    let slice = unsafe { std::slice::from_raw_parts(shmaddr as *const u8, size) };
+    let mut bgra = Vec::with_capacity(size);
+    // SHM data is in server's native format (typically BGRX/BGRA 32-bit). Copy and ensure alpha=255 where needed.
+    // For 32-bit depth, each pixel is 4 bytes: B,G,R,pad/X. We expand pad to 255.
+    // shm data may be BGRP? Just copy and force alpha.
+    bgra.extend_from_slice(slice);
+    // Ensure alpha channel is opaque if server wrote X (unused) byte
+    for chunk in bgra.chunks_exact_mut(4) {
+        if chunk[3] == 0 { chunk[3] = 255; }
+    }
     Ok(bgra)
 }
 
