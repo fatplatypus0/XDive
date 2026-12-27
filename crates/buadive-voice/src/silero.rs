@@ -9,14 +9,59 @@ use std::sync::OnceLock;
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
 fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
-    let local_app_data = std::env::var("LOCALAPPDATA")
-        .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
-    let candidates = [
-        model.with_file_name("onnxruntime.dll"),
-        PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
-        PathBuf::from(format!(r"{local_app_data}\Handy\onnxruntime.dll")),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    #[cfg(target_os = "windows")]
+    {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+        let candidates = [
+            model.with_file_name("onnxruntime.dll"),
+            PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
+            PathBuf::from(format!(r"{local_app_data}\Handy\onnxruntime.dll")),
+        ];
+        return candidates.into_iter().find(|p| p.is_file());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Search for libonnxruntime.so near model, venv, XDG, system paths
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/user"));
+        let xdg = dirs::data_dir().or_else(dirs::config_dir).unwrap_or_else(|| PathBuf::from("/tmp"));
+        let candidates = [
+            model.with_file_name("libonnxruntime.so"),
+            model.with_file_name("libonnxruntime.so.1"),
+            model.with_file_name("onnxruntime.so"),
+            xdg.join("BUADive-Computer/voice-0.6/libonnxruntime.so"),
+            xdg.join("BUADive-Computer/voice-0.6/libonnxruntime.so.1"),
+            home.join(".venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so"),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/libonnxruntime.so"),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu/libonnxruntime.so.1"),
+            PathBuf::from("/usr/local/lib/libonnxruntime.so"),
+            PathBuf::from("/usr/lib/libonnxruntime.so"),
+        ];
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+        // Also try LD_LIBRARY_PATH search
+        if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+            for dir in ld.split(':') {
+                let p = PathBuf::from(dir).join("libonnxruntime.so");
+                if p.is_file() { return Some(p); }
+                let p2 = PathBuf::from(dir).join("libonnxruntime.so.1");
+                if p2.is_file() { return Some(p2); }
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+        let candidates = [
+            model.with_file_name("onnxruntime.dll"),
+            PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
+            PathBuf::from(format!(r"{local_app_data}\Handy\onnxruntime.dll")),
+        ];
+        return candidates.into_iter().find(|p| p.is_file());
+    }
 }
 
 fn ensure_ort_env(model: &Path) -> Result<Environment> {
@@ -37,7 +82,7 @@ fn ensure_ort_env(model: &Path) -> Result<Environment> {
     }
 }
 
-/// Real neural Silero VAD (`silero_vad.onnx`) running locally on CPU via `onnxruntime.dll`.
+/// Real neural Silero VAD (`silero_vad.onnx`) running locally on CPU via `onnxruntime` (`.dll` on Windows, `.so` on Linux).
 /// Matches LocalJarvis's exact 512-sample (32ms @ 16kHz) streaming inference with 64-sample context
 /// and `[2, 1, 128]` recurrent state, cleanly rejecting USB mic hum & fan noise while catching
 /// natural speech at `p >= 0.50`.
@@ -146,7 +191,7 @@ impl SileroVad {
     }
 }
 
-/// Unified VAD that uses neural `SileroVad` whenever `silero_vad.onnx` + `onnxruntime.dll` are
+/// Unified VAD that uses neural `SileroVad` whenever `silero_vad.onnx` + `onnxruntime` (`.dll`/`.so`) are
 /// available, and falls back to `SimpleVad` otherwise.
 pub enum VadEngine {
     Silero(SileroVad),

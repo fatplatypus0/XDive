@@ -269,41 +269,122 @@ pub struct VoiceConfig {
 
 impl Default for VoiceConfig {
     fn default() -> Self {
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
-        let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
-        let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
-        let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
-        let vad = pack.join("silero_vad.onnx");
-        let dll = pack.join("transcribe.dll");
-        let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
-        let candidates = [
-            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            format!(r"{local_app_data}\Handy\transcribe.dll"),
-        ];
-        let transcribe_dll_path = candidates
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .cloned()
-            .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(ms) = find_moonshine_medium() {
-            ms
-        } else if let Some(q8) = find_handy_q8_nemotron() {
-            q8
-        } else if installed && legacy_model.is_file() {
-            legacy_model.to_string_lossy().into_owned()
-        } else {
-            r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+        #[cfg(target_os = "windows")]
+        let (pack, dll, vad, pack_runtime, installed, transcribe_dll_path, stt_model_path, vad_model_path) = {
+            let local_app_data = std::env::var("LOCALAPPDATA")
+                .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+            let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
+            let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+            let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+            let vad = pack.join("silero_vad.onnx");
+            let dll = pack.join("transcribe.dll");
+            let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+            let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
+            let candidates = [
+                r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
+                r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
+                format!(r"{local_app_data}\Handy\transcribe.dll"),
+            ];
+            let transcribe_dll_path = candidates
+                .iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .cloned()
+                .unwrap_or_else(|| candidates[2].clone());
+            let stt_model_path = if let Some(ms) = find_moonshine_medium() {
+                ms
+            } else if let Some(q8) = find_handy_q8_nemotron() {
+                q8
+            } else if installed && legacy_model.is_file() {
+                legacy_model.to_string_lossy().into_owned()
+            } else {
+                r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+            };
+            let vad_model_path = if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() };
+            let dll_str = if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path.clone() };
+            (pack, dll_str.clone(), vad_model_path.clone(), pack_runtime, installed, dll_str, stt_model_path, vad_model_path)
         };
+        #[cfg(target_os = "linux")]
+        let (pack, dll, vad, pack_runtime, installed, transcribe_dll_path, stt_model_path, vad_model_path) = {
+            let base = dirs::data_dir().or_else(dirs::config_dir).unwrap_or_else(|| PathBuf::from("/tmp"));
+            let pack = base.join("BUADive-Computer").join("voice-0.6");
+            let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+            let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+            let vad = pack.join("silero_vad.onnx");
+            let dll = pack.join("libtranscribe.so");
+            let pack_runtime = dll.is_file() && vad.is_file() && (pack.join("libonnxruntime.so").is_file() || pack.join("onnxruntime.so").is_file());
+            let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
+            // Linux candidates: venv, XDG, system lib
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/user"));
+            let candidates = [
+                home.join(".venv/lib/python3.12/site-packages/transcribe_cpp_native/_native/libtranscribe.so").to_string_lossy().into_owned(),
+                pack.join("libtranscribe.so").to_string_lossy().into_owned(),
+                "/usr/local/lib/libtranscribe.so".to_string(),
+                "/usr/lib/libtranscribe.so".to_string(),
+            ];
+            let transcribe_dll_path = candidates
+                .iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .cloned()
+                .unwrap_or_else(|| pack.join("libtranscribe.so").to_string_lossy().into_owned());
+            let stt_model_path = if let Some(ms) = find_moonshine_medium() {
+                ms
+            } else if let Some(q8) = find_handy_q8_nemotron() {
+                q8
+            } else if installed && legacy_model.is_file() {
+                legacy_model.to_string_lossy().into_owned()
+            } else {
+                dirs::data_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("BUADive-Computer/models/nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf").to_string_lossy().into_owned()
+            };
+            let vad_model_path = if pack_runtime { vad.to_string_lossy().into_owned() } else { base.join("BUADive-Computer/models/silero_vad.onnx").to_string_lossy().into_owned() };
+            let dll_str = if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path.clone() };
+            (pack, dll_str.clone(), vad_model_path.clone(), pack_runtime, installed, dll_str, stt_model_path, vad_model_path)
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let (pack, dll, vad, pack_runtime, installed, transcribe_dll_path, stt_model_path, vad_model_path) = {
+            let local_app_data = std::env::var("LOCALAPPDATA")
+                .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
+            let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
+            let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+            let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+            let vad = pack.join("silero_vad.onnx");
+            let dll = pack.join("transcribe.dll");
+            let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+            let installed = pack_runtime && (moonshine_pack.is_file() || legacy_model.is_file());
+            let candidates = [
+                r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
+                r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
+                format!(r"{local_app_data}\Handy\transcribe.dll"),
+            ];
+            let transcribe_dll_path = candidates
+                .iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .cloned()
+                .unwrap_or_else(|| candidates[2].clone());
+            let stt_model_path = if let Some(ms) = find_moonshine_medium() {
+                ms
+            } else if let Some(q8) = find_handy_q8_nemotron() {
+                q8
+            } else if installed && legacy_model.is_file() {
+                legacy_model.to_string_lossy().into_owned()
+            } else {
+                r"C:\AppsNew\LocalJarvis\models\nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf".to_string()
+            };
+            let vad_model_path = if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() };
+            let dll_str = if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path.clone() };
+            (pack, dll_str.clone(), vad_model_path.clone(), pack_runtime, installed, dll_str, stt_model_path, vad_model_path)
+        };
+        // Unused pack vars for future extension; kept for parity
+        let _ = &pack;
+        let _ = &vad;
+        let _ = &pack_runtime;
+        let _ = &installed;
         Self {
             enabled: true,
             always_listening: false,
             input_device: None,
-            transcribe_dll_path: if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
+            transcribe_dll_path,
             stt_model_path,
-            vad_model_path: if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
+            vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
             n_threads: 4,
@@ -317,30 +398,99 @@ impl Default for VoiceConfig {
 }
 
 pub fn find_moonshine_medium() -> Option<String> {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("BUADive-Computer");
-        for rel in [
-            r"models\moonshine-streaming-medium-Q8_0.gguf",
-            r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
-            r"models\moonshine-streaming-medium-F16.gguf",
-        ] {
-            let p = base.join(rel);
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("BUADive-Computer");
+            for rel in [
+                r"models\moonshine-streaming-medium-Q8_0.gguf",
+                r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
+                r"models\moonshine-streaming-medium-F16.gguf",
+            ] {
+                let p = base.join(rel);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
             }
         }
-    }
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
-    let entries = std::fs::read_dir(snapshots).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+        let profile = std::env::var("USERPROFILE").ok()?;
+        let snapshots = PathBuf::from(profile)
+            .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
+        let entries = std::fs::read_dir(snapshots).ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
+        return None;
     }
-    None
+    #[cfg(target_os = "linux")]
+    {
+        // XDG data dir first
+        if let Some(base) = dirs::data_dir().map(|d| d.join("BUADive-Computer")) {
+            for rel in [
+                "models/moonshine-streaming-medium-Q8_0.gguf",
+                "voice-0.6/moonshine-streaming-medium-Q8_0.gguf",
+                "models/moonshine-streaming-medium-F16.gguf",
+            ] {
+                let p = base.join(rel);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        // Also check LOCALAPPDATA-style for compatibility if set via env
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("BUADive-Computer");
+            for rel in [
+                "models/moonshine-streaming-medium-Q8_0.gguf",
+                "voice-0.6/moonshine-streaming-medium-Q8_0.gguf",
+            ] {
+                let p = base.join(rel);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let home = dirs::home_dir()?;
+        let snapshots = home.join(".cache/huggingface/hub/models--handy-computer--moonshine-streaming-medium-gguf/snapshots");
+        let entries = std::fs::read_dir(snapshots).ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("BUADive-Computer");
+            for rel in [
+                r"models\moonshine-streaming-medium-Q8_0.gguf",
+                r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
+                r"models\moonshine-streaming-medium-F16.gguf",
+            ] {
+                let p = base.join(rel);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let profile = std::env::var("USERPROFILE").ok()?;
+        let snapshots = PathBuf::from(profile)
+            .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
+        let entries = std::fs::read_dir(snapshots).ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
 }
 
 pub fn moonshine_medium_installed() -> bool {
@@ -348,17 +498,47 @@ pub fn moonshine_medium_installed() -> bool {
 }
 
 fn find_handy_q8_nemotron() -> Option<String> {
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
-    let entries = std::fs::read_dir(snapshots).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+    #[cfg(target_os = "windows")]
+    {
+        let profile = std::env::var("USERPROFILE").ok()?;
+        let snapshots = PathBuf::from(profile)
+            .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
+        let entries = std::fs::read_dir(snapshots).ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
+        return None;
     }
-    None
+    #[cfg(target_os = "linux")]
+    {
+        let home = dirs::home_dir()?;
+        let snapshots = home.join(".cache/huggingface/hub/models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf/snapshots");
+        let entries = std::fs::read_dir(snapshots).ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let profile = std::env::var("USERPROFILE").ok()?;
+        let snapshots = PathBuf::from(profile)
+            .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
+        let entries = std::fs::read_dir(snapshots).ok()?;
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -505,10 +685,31 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        let base = std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        base.join("BUADive-Computer").join("config.json")
+        #[cfg(target_os = "windows")]
+        {
+            let base = std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            return base.join("BUADive-Computer").join("config.json");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(base) = dirs::config_dir() {
+                return base.join("BUADive-Computer").join("config.json");
+            }
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                return PathBuf::from(xdg).join("BUADive-Computer").join("config.json");
+            }
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/user"));
+            return home.join(".config").join("BUADive-Computer").join("config.json");
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let base = std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            return base.join("BUADive-Computer").join("config.json");
+        }
     }
 
     pub fn load() -> Self {

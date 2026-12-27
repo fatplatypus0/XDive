@@ -188,33 +188,105 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
 
 /// npm can leave a shell error message named opencode.exe when postinstall is blocked.
 /// Check the actual target before starting even a background model-discovery probe.
+#[cfg(target_os = "windows")]
 fn windows_image(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return false };
     let mut dos = [0u8; 64];
-    if file.read_exact(&mut dos).is_err() || &dos[..2] != b"MZ" { return false; }
+    if file.read_exact(&mut dos).is_err() || &dos[..2] != b"MZ" { return false };
     let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
     let mut signature = [0u8; 4];
     offset >= 64 && file.seek(SeekFrom::Start(offset.into())).is_ok()
         && file.read_exact(&mut signature).is_ok() && signature == *b"PE\0\0"
 }
 
+#[cfg(not(target_os = "windows"))]
+fn windows_image(_path: &Path) -> bool { false }
+
+#[cfg(target_os = "windows")]
 fn usable_candidate(command: &str, path: &Path) -> bool {
-    if !path.is_file() { return false; }
-    if !command.eq_ignore_ascii_case("opencode") { return true; }
+    if !path.is_file() { return false };
+    if !command.eq_ignore_ascii_case("opencode") { return true };
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-    if ext.eq_ignore_ascii_case("exe") || ext.is_empty() { return windows_image(path); }
+    if ext.eq_ignore_ascii_case("exe") || ext.is_empty() { return windows_image(path) };
     let Ok(script) = std::fs::read_to_string(path) else { return false };
     let script = script.to_ascii_lowercase().replace('/', "\\");
     let target = r"node_modules\@opencode\cli\bin\opencode.exe";
     !script.contains(target) || path.parent().is_some_and(|dir| windows_image(&dir.join(target)))
 }
 
+#[cfg(target_os = "linux")]
+fn usable_candidate(command: &str, path: &Path) -> bool {
+    if !path.is_file() { return false };
+    if !command.eq_ignore_ascii_case("opencode") { return true };
+    if let Ok(script) = std::fs::read_to_string(path) {
+        let lower = script.to_ascii_lowercase().replace('\\', "/");
+        if lower.contains("node_modules") && lower.contains("@opencode") {
+            if let Some(dir) = path.parent() {
+                let t1 = dir.join("node_modules/@opencode/cli/bin/opencode");
+                let t2 = dir.join("node_modules/@opencode/cli/bin/opencode.js");
+                let t3 = dir.join("node_modules/@opencode/cli/bin/opencode.exe");
+                if !t1.is_file() && !t2.is_file() && !t3.is_file() { return false; }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn usable_candidate(_command: &str, path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(target_os = "windows")]
+fn extra_dirs_for_platform() -> Vec<PathBuf> {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
+    vec![
+        PathBuf::from(&local_app).join(r"Microsoft\WinGet\Links"),
+        PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
+        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
+        PathBuf::from(&local_app).join("agy").join("bin"),
+        PathBuf::from(&appdata).join("npm"),
+        PathBuf::from(&userprofile).join(".grok").join("bin"),
+        PathBuf::from(&userprofile).join(".local").join("bin"),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn extra_dirs_for_platform() -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/user"));
+    let mut d = vec![
+        home.join(".local").join("bin"),
+        home.join(".cargo").join("bin"),
+        home.join(".npm-global").join("bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/snap/bin"),
+        PathBuf::from("/var/lib/snapd/snap/bin"),
+        home.join(".grok").join("bin"),
+        home.join("agy").join("bin"),
+        PathBuf::from("/opt/node/bin"),
+    ];
+    if let Ok(p) = std::env::var("NPM_CONFIG_PREFIX") {
+        d.push(PathBuf::from(p).join("bin"));
+    }
+    d
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn extra_dirs_for_platform() -> Vec<PathBuf> {
+    vec![PathBuf::from("/usr/local/bin")]
+}
+
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     if command == "http" {
         return None;
     }
+    #[cfg(target_os = "windows")]
     let exts = [".exe", ".EXE", ".cmd", ".CMD", ".bat", ".BAT", ""];
+    #[cfg(not(target_os = "windows"))]
+    let exts = ["", ".sh"];
 
     // 1. Scan PATH
     if let Ok(path_env) = std::env::var("PATH") {
@@ -228,21 +300,8 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         }
     }
 
-    // 2. Well-known Windows user install paths
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
-
-    let extra_dirs = [
-        PathBuf::from(&local_app).join(r"Microsoft\WinGet\Links"),
-        PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
-        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
-        PathBuf::from(&local_app).join("agy").join("bin"),
-        PathBuf::from(&appdata).join("npm"),
-        PathBuf::from(&userprofile).join(".grok").join("bin"),
-        PathBuf::from(&userprofile).join(".local").join("bin"),
-    ];
-    for dir in extra_dirs {
+    // 2. Well-known extra dirs (platform specific)
+    for dir in extra_dirs_for_platform() {
         for ext in exts {
             let candidate = dir.join(format!("{}{}", command, ext));
             if usable_candidate(command, &candidate) {
@@ -579,27 +638,49 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
     }
 }
 
-/// Spawns `.cmd`/`.bat` shims via `cmd.exe /C` on Windows, and `.exe` directly.
+/// Spawns `.cmd`/`.bat` shims via `cmd.exe /C` on Windows, `.sh` via `sh` on Linux, and binaries directly.
 pub fn spawn_cli_command(exe: &Path, args: &[&str]) -> Command {
     let ext = exe
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "cmd" || ext == "bat" {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/D").arg("/C").arg(exe);
-        for a in args {
-            cmd.arg(a);
+    #[cfg(target_os = "windows")]
+    {
+        if ext == "cmd" || ext == "bat" {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/D").arg("/C").arg(exe);
+            for a in args {
+                cmd.arg(a);
+            }
+            return cmd;
         }
-        cmd
-    } else {
-        let mut cmd = Command::new(exe);
-        for a in args {
-            cmd.arg(a);
-        }
-        cmd
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if ext == "sh" {
+            let mut cmd = Command::new("sh");
+            cmd.arg(exe);
+            for a in args {
+                cmd.arg(a);
+            }
+            return cmd;
+        }
+        // On Linux, .cmd/.bat shims should never happen, but if they do, try sh
+        if ext == "cmd" || ext == "bat" {
+            let mut cmd = Command::new("sh");
+            cmd.arg(exe);
+            for a in args {
+                cmd.arg(a);
+            }
+            return cmd;
+        }
+    }
+    let mut cmd = Command::new(exe);
+    for a in args {
+        cmd.arg(a);
+    }
+    cmd
 }
 
 async fn send_rpc(stdin: &mut tokio::process::ChildStdin, id: u64, method: &str, params: Value) -> Result<(), anyhow::Error> {
@@ -632,6 +713,7 @@ async fn read_rpc_response(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "windows")]
     #[test]
     fn skips_opencode_placeholder_and_its_npm_launchers() {
         let dir = std::env::temp_dir().join(format!("buadive-shim-{}", std::process::id()));
@@ -645,6 +727,28 @@ mod tests {
         assert!(super::usable_candidate("opencode", &std::env::current_exe().unwrap()));
         std::fs::remove_file(exe).unwrap();
         std::fs::remove_file(shim).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn skips_opencode_placeholder_and_its_npm_launchers() {
+        let dir = std::env::temp_dir().join(format!("buadive-shim-linux-{}", std::process::id()));
+        let exe = dir.join("node_modules/@opencode/cli/bin/opencode");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let shim = dir.join("opencode");
+        std::fs::write(&shim, "#!/bin/sh\nexec node_modules/@opencode/cli/bin/opencode "$@"").unwrap();
+        std::fs::write(&exe, "echo postinstall was not run").unwrap();
+        // shim points to missing target via node_modules -> should be filtered if target missing? Our Linux check looks for target existence.
+        // Remove target to simulate placeholder, then assert shim is rejected
+        std::fs::remove_file(&exe).unwrap();
+        assert!(!super::usable_candidate("opencode", &shim));
+        // Recreate target and ensure shim passes
+        std::fs::write(&exe, "#!/bin/sh\necho ok").unwrap();
+        assert!(super::usable_candidate("opencode", &shim));
+        assert!(super::usable_candidate("opencode", &std::env::current_exe().unwrap()));
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::remove_file(&shim).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;

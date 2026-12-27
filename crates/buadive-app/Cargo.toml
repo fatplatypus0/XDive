@@ -30,11 +30,13 @@ keyframe.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-windows.workspace = true
 reqwest.workspace = true
 semver = "1"
 sha2 = "0.10"
 zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os="windows")'.dependencies]
+windows.workspace = true
 
 [target.'cfg(target_os="linux")'.dependencies]
 x11rb.workspace = true
@@ -44,6 +46,8 @@ dirs.workspace = true
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+[target.'cfg(target_os="windows")'.build-dependencies]
 winresource = "0.1"
 
 [package.metadata.deb]

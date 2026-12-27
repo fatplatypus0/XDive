@@ -282,28 +282,87 @@ pub struct TranscribeEngine {
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
 
+fn resolve_transcribe_lib(provided: &Path) -> Option<std::path::PathBuf> {
+    if provided.is_file() {
+        return Some(provided.to_path_buf());
+    }
+    // Try sibling with alternative naming: transcribe.dll <-> libtranscribe.so <-> transcribe.so
+    if let Some(dir) = provided.parent() {
+        let file = provided.file_name()?.to_string_lossy();
+        let candidates = [
+            file.replace("transcribe.dll", "libtranscribe.so"),
+            file.replace("transcribe.dll", "transcribe.so"),
+            file.replace("libtranscribe.so", "transcribe.dll"),
+            "libtranscribe.so".to_string(),
+            "transcribe.so".to_string(),
+            "transcribe.dll".to_string(),
+        ];
+        for cand in candidates {
+            let p = dir.join(&cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // Try XDG fallback: $XDG_DATA_HOME/BUADive-Computer/voice-0.6/
+    if let Some(data) = dirs::data_dir().or_else(dirs::config_dir) {
+        for name in ["libtranscribe.so", "transcribe.so", "transcribe.dll"] {
+            let p = data.join("BUADive-Computer").join("voice-0.6").join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+            let p2 = data.join("BUADive-Computer").join("models").join(name);
+            if p2.is_file() {
+                return Some(p2);
+            }
+        }
+    }
+    None
+}
+
 impl TranscribeEngine {
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
-        if !dll_path.is_file() {
-            return Err(anyhow!("transcribe.dll not found at {}", dll_path.display()));
-        }
+        let dll_path = resolve_transcribe_lib(dll_path).ok_or_else(|| anyhow!("transcribe library not found at {} (tried .dll/.so variants and XDG fallback)", dll_path.display()))?;
         if !model_path.is_file() {
             return Err(anyhow!("STT model not found at {}", model_path.display()));
         }
 
-        // Ensure sibling DLLs (ggml.dll, ggml-cpu-*.dll, ggml-vulkan.dll) next to transcribe.dll resolve cleanly
+        // Ensure sibling libs (ggml.dll/.so, onnxruntime.dll/.so) next to transcribe lib resolve cleanly
         if let Some(dir) = dll_path.parent() {
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            let dir_str = dir.to_string_lossy();
-            if !current_path.contains(dir_str.as_ref()) {
-                unsafe {
-                    std::env::set_var("PATH", format!("{};{}", dir_str, current_path));
+            let dir_str = dir.to_string_lossy().to_string();
+            #[cfg(target_os = "windows")]
+            {
+                let current = std::env::var("PATH").unwrap_or_default();
+                if !current.contains(&dir_str) {
+                    unsafe { std::env::set_var("PATH", format!("{};{}", dir_str, current)); }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                if !current.split(':').any(|p| p == dir_str) {
+                    let new = if current.is_empty() { dir_str.clone() } else { format!("{}:{}", dir_str, current) };
+                    unsafe { std::env::set_var("LD_LIBRARY_PATH", new); }
+                }
+                // Also extend PATH for consistency
+                let cur_path = std::env::var("PATH").unwrap_or_default();
+                if !cur_path.split(':').any(|p| p == dir_str) {
+                    let new_path = if cur_path.is_empty() { dir_str } else { format!("{}:{}", dir_str, cur_path) };
+                    // Don't overwrite LD_LIBRARY_PATH's dir_str again; use full path
+                    unsafe { std::env::set_var("PATH", new_path); }
+                }
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            {
+                let current = std::env::var("PATH").unwrap_or_default();
+                if !current.contains(&dir_str) {
+                    unsafe { std::env::set_var("PATH", format!("{}:{}", dir_str, current)); }
                 }
             }
         }
 
         let lib = unsafe {
-            Library::new(dll_path)
+            Library::new(&dll_path)
                 .with_context(|| format!("failed to load {}", dll_path.display()))?
         };
 

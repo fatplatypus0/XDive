@@ -36,9 +36,30 @@ enum VoiceCmd {
     Shutdown,
 }
 
-/// Enumerates all Windows WASAPI input microphones (deduplicated, with the system default listed first).
+fn preferred_host() -> cpal::Host {
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux prefer PulseAudio/PipeWire-pulse if available, otherwise ALSA.
+        // cpal defaults to ALSA on many distros but Pulse gives better shared-mode behavior.
+        // Use Debug representation to avoid relying on HostId::name() API variance.
+        let available = cpal::available_hosts();
+        for id in &available {
+            let dbg = format!("{:?}", id).to_ascii_lowercase();
+            if dbg.contains("pulse") {
+                if let Ok(h) = cpal::host_from_id(*id) {
+                    tracing::info!("Using PulseAudio host for capture (available hosts: {:?})", available);
+                    return h;
+                }
+            }
+        }
+        tracing::info!("PulseAudio not found, using default host (available: {:?})", available);
+    }
+    cpal::default_host()
+}
+
+/// Enumerates all input microphones (WASAPI on Windows, ALSA/PulseAudio on Linux) deduplicated, default first.
 pub fn list_input_devices() -> Vec<String> {
-    let host = cpal::default_host();
+    let host = preferred_host();
     let default_name = host
         .default_input_device()
         .and_then(|d| d.name().ok());
@@ -59,7 +80,7 @@ pub fn list_input_devices() -> Vec<String> {
 }
 
 fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device> {
-    let host = cpal::default_host();
+    let host = preferred_host();
     if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(devs) = host.input_devices() {
             for d in devs {
@@ -77,8 +98,8 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device> {
         .ok_or_else(|| anyhow!("no default microphone found"))
 }
 
-/// Manages true always-listening local WASAPI microphone capture, anti-aliased 16 kHz resampling,
-/// Moonshine Medium / local streaming STT (`transcribe.dll`), pre-speech buffered VAD,
+/// Manages true always-listening local microphone capture (WASAPI on Windows, Pulse/ALSA on Linux), anti-aliased 16 kHz resampling,
+/// Moonshine Medium / local streaming STT (`transcribe.dll`/`libtranscribe.so`), pre-speech buffered VAD,
 /// and live ~3-word mid-flight steering into `SteeringHub`.
 #[derive(Clone)]
 pub struct VoiceEngine {
@@ -353,8 +374,8 @@ enum ListenExit {
     Shutdown,
 }
 
-/// Always use Windows WASAPI's native `default_input_config()` (e.g. 44.1 kHz or 48 kHz)
-/// and resample cleanly with `Resampler16k`. Never override rate/channels on WASAPI shared mode!
+/// Always use the native `default_input_config()` (48 kHz WASAPI on Windows, 44.1/48 kHz ALSA/Pulse on Linux)
+/// and resample cleanly with `Resampler16k`. Never override rate/channels on shared mode!
 fn open_default_input_config(
     device: &cpal::Device,
 ) -> Result<(cpal::StreamConfig, cpal::SampleFormat)> {
@@ -771,11 +792,11 @@ fn is_filler_noise(text: &str) -> bool {
     !crate::steerer::has_actionable_text(text)
 }
 
-/// Live diagnostic probe for `buadive test-mic`: opens default WASAPI input, records `duration_ms`,
+/// Live diagnostic probe for `buadive test-mic`: opens default input (WASAPI/Pulse/ALSA), records `duration_ms`,
 /// resamples to 16 kHz, and reports device info, sample count, ambient/peak RMS, and Silero neural VAD probabilities.
 pub fn probe_microphone(duration_ms: u64) -> Result<String> {
     let cfg = buadive_core::VoiceConfig::default();
-    let host = cpal::default_host();
+    let host = preferred_host();
     let device = host
         .default_input_device()
         .ok_or_else(|| anyhow!("no default microphone found"))?;
