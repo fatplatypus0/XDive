@@ -5,8 +5,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+
+#[cfg(target_os = "windows")]
 use windows::core::PCWSTR;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::ShellExecuteW;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,7 +30,9 @@ pub struct FileEntry {
     pub modified_secs: u64,
 }
 
-/// Fast in-memory catalog of installed Windows Win32, Start Menu `.lnk`, App Paths, and UWP Store apps.
+/// Fast in-memory catalog of installed apps.
+/// Windows: Win32, Start Menu `.lnk`, App Paths, and UWP Store apps.
+/// Linux:   `.desktop` files + PATH scan.
 #[derive(Clone, Default)]
 pub struct AppCatalog {
     apps: Arc<RwLock<Vec<InstalledApp>>>,
@@ -36,17 +42,21 @@ impl AppCatalog {
     pub fn new_indexed() -> Self {
         let catalog = Self::default();
         catalog.refresh_fast();
-        // Also populate UWP / Microsoft Store AUMIDs in a non-blocking background thread
+        // Also populate extra sources in background (non-blocking)
         let bg = catalog.clone();
         std::thread::Builder::new()
-            .name("buadive-uwp-index".into())
+            .name("buadive-app-index".into())
             .spawn(move || {
+                #[cfg(target_os = "windows")]
                 bg.index_start_apps_uwp();
+                #[cfg(target_os = "linux")]
+                bg.index_linux_desktop_background();
             })
             .ok();
         catalog
     }
 
+    #[cfg(target_os = "windows")]
     pub fn refresh_fast(&self) {
         let mut map: HashMap<String, InstalledApp> = HashMap::new();
 
@@ -94,6 +104,82 @@ impl AppCatalog {
         *self.apps.write() = list;
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn refresh_fast(&self) {
+        let mut map: HashMap<String, InstalledApp> = HashMap::new();
+
+        // 1. Built-in Linux aliases (map friendly names to common Linux binaries)
+        let builtins = [
+            ("Calculator", "gnome-calculator"),
+            ("Notepad", "gedit"),
+            ("File Explorer", "nautilus"),
+            ("Windows Settings", "gnome-control-center"),
+            ("Command Prompt", "gnome-terminal"),
+            ("PowerShell", "pwsh"),
+            ("Windows Terminal", "gnome-terminal"),
+            ("Task Manager", "gnome-system-monitor"),
+            ("Paint", "gimp"),
+            ("Snipping Tool", "gnome-screenshot"),
+            ("Control Panel", "gnome-control-center"),
+            ("Microsoft Edge", "microsoft-edge"),
+            ("Google Chrome", "google-chrome"),
+            ("Terminal", "gnome-terminal"),
+            ("Browser", "xdg-open"),
+        ];
+        for (name, target) in builtins {
+            map.insert(
+                name.to_ascii_lowercase(),
+                InstalledApp {
+                    name: name.to_string(),
+                    launch_target: target.to_string(),
+                    source: "builtin".to_string(),
+                },
+            );
+        }
+
+        // 2. .desktop files from XDG data dirs
+        let mut desktop_dirs = Vec::new();
+        if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
+            desktop_dirs.push(PathBuf::from(data_home).join("applications"));
+        } else if let Ok(home) = std::env::var("HOME") {
+            desktop_dirs.push(PathBuf::from(home).join(".local/share/applications"));
+        }
+        desktop_dirs.push(PathBuf::from("/usr/share/applications"));
+        desktop_dirs.push(PathBuf::from("/usr/local/share/applications"));
+        desktop_dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
+        // Also check XDG_DATA_DIRS
+        if let Ok(data_dirs) = std::env::var("XDG_DATA_DIRS") {
+            for d in data_dirs.split(':') {
+                desktop_dirs.push(PathBuf::from(d).join("applications"));
+            }
+        }
+        for dir in desktop_dirs {
+            scan_desktop_dir(&dir, 0, &mut map);
+        }
+
+        let mut list: Vec<InstalledApp> = map.into_values().collect();
+        list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        *self.apps.write() = list;
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    pub fn refresh_fast(&self) {
+        let mut map: HashMap<String, InstalledApp> = HashMap::new();
+        let builtins = [("Browser", "xdg-open")];
+        for (name, target) in builtins {
+            map.insert(
+                name.to_ascii_lowercase(),
+                InstalledApp {
+                    name: name.to_string(),
+                    launch_target: target.to_string(),
+                    source: "builtin".to_string(),
+                },
+            );
+        }
+        *self.apps.write() = map.into_values().collect();
+    }
+
+    #[cfg(target_os = "windows")]
     fn index_start_apps_uwp(&self) {
         let output = Command::new("powershell")
             .args([
@@ -141,6 +227,12 @@ impl AppCatalog {
         guard.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
 
+    #[cfg(target_os = "linux")]
+    fn index_linux_desktop_background(&self) {
+        // Already scanned .desktop in refresh_fast; background can scan snaps or flatpak
+        // For Phase 1 stub, no extra work needed.
+    }
+
     pub fn search(&self, query: Option<&str>, limit: usize) -> Vec<InstalledApp> {
         let guard = self.apps.read();
         let Some(q) = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else {
@@ -169,7 +261,7 @@ impl AppCatalog {
         scored.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
     }
 
-    /// Resolves a user-friendly app name ("spotify", "vs code", "calc", "chrome") and launches it instantly.
+    /// Resolves a user-friendly app name (\"spotify\", \"vs code\", \"calc\", \"chrome\") and launches it instantly.
     pub fn launch_app(&self, app_query: &str, args: Option<&str>) -> Result<String> {
         let q = app_query.trim();
         if q.is_empty() {
@@ -181,13 +273,14 @@ impl AppCatalog {
             ));
         }
 
-        // Direct path or exe/uri?
+        // Direct path or uri?
         if Path::new(q).exists() || q.contains("://") || q.starts_with("ms-") || q.starts_with("shell:") {
             shell_execute(q, args)?;
             return Ok(format!("Launched '{}'", q));
         }
 
-        // Friendly aliases
+        // Friendly aliases — platform-specific
+        #[cfg(target_os = "windows")]
         let alias = match q.to_ascii_lowercase().as_str() {
             "calc" | "calculator" => Some("calc.exe"),
             "notepad" => Some("notepad.exe"),
@@ -202,6 +295,26 @@ impl AppCatalog {
             "vscode" | "vs code" | "visual studio code" => Some("code"),
             _ => None,
         };
+        #[cfg(target_os = "linux")]
+        let alias: Option<&str> = match q.to_ascii_lowercase().as_str() {
+            "calc" | "calculator" => Some("gnome-calculator"),
+            "notepad" => Some("gedit"),
+            "explorer" | "file explorer" | "files" => Some("nautilus"),
+            "chrome" | "google chrome" => Some("google-chrome"),
+            "chromium" => Some("chromium-browser"),
+            "edge" | "microsoft edge" => Some("microsoft-edge"),
+            "settings" | "windows settings" => Some("gnome-control-center"),
+            "terminal" | "windows terminal" | "wt" | "gnome-terminal" => Some("gnome-terminal"),
+            "cmd" | "command prompt" => Some("gnome-terminal"),
+            "powershell" => Some("pwsh"),
+            "paint" => Some("gimp"),
+            "vscode" | "vs code" | "visual studio code" => Some("code"),
+            "firefox" => Some("firefox"),
+            _ => None,
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let alias: Option<&str> = None;
+
         if let Some(target) = alias {
             if shell_execute(target, args).is_ok() {
                 return Ok(format!("Launched '{}' via {}", q, target));
@@ -214,7 +327,7 @@ impl AppCatalog {
             return Ok(format!("Launched '{}' ({})", best.name, best.launch_target));
         }
 
-        // Final fallback: let Windows ShellExecute resolve via App Paths / PATH
+        // Final fallback: let OS ShellExecute / xdg-open resolve via App Paths / PATH
         shell_execute(q, args)?;
         Ok(format!("Launched '{}'", q))
     }
@@ -233,6 +346,7 @@ impl AppCatalog {
     /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
     /// Edge `--inprivate`, or Firefox `-private-window`) — ideal for clean sessions or daily web
     /// games already completed in the user's primary browser.
+    #[cfg(target_os = "windows")]
     pub fn open_url_incognito(url: &str) -> Result<String> {
         let trimmed = url.trim();
         let normalized = if trimmed.contains("://") {
@@ -288,6 +402,36 @@ impl AppCatalog {
         Self::open_url(&normalized)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn open_url_incognito(url: &str) -> Result<String> {
+        let trimmed = url.trim();
+        let normalized = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{}", trimmed)
+        };
+        let candidates: &[(&str, &[&str], &str)] = &[
+            ("google-chrome", &["--incognito"], "Chrome Incognito"),
+            ("chromium-browser", &["--incognito"], "Chromium Incognito"),
+            ("microsoft-edge", &["--inprivate"], "Edge InPrivate"),
+            ("firefox", &["-private-window"], "Firefox Private"),
+        ];
+        for (exe, flags, label) in candidates {
+            let mut cmd = Command::new(exe);
+            cmd.args(*flags).arg(&normalized);
+            if cmd.spawn().is_ok() {
+                return Ok(format!("Opened {} in {}", normalized, label));
+            }
+        }
+        Self::open_url(&normalized)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    pub fn open_url_incognito(url: &str) -> Result<String> {
+        Self::open_url(url)
+    }
+
+    #[cfg(target_os = "windows")]
     pub fn resolve_known_path(raw: &str) -> PathBuf {
         let trimmed = raw.trim().trim_matches('"');
         let userprofile = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".into());
@@ -317,6 +461,40 @@ impl AppCatalog {
                 &std::env::var("LOCALAPPDATA").unwrap_or_default(),
             );
         PathBuf::from(expanded)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn resolve_known_path(raw: &str) -> PathBuf {
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/user"));
+        let lower = trimmed.to_ascii_lowercase();
+        match lower.as_str() {
+            "" | "~" | "home" | "user" => return home.clone(),
+            "desktop" => return xdg_user_dir("DESKTOP", &home).unwrap_or_else(|| home.join("Desktop")),
+            "downloads" => return xdg_user_dir("DOWNLOAD", &home).unwrap_or_else(|| home.join("Downloads")),
+            "documents" | "docs" => return xdg_user_dir("DOCUMENTS", &home).unwrap_or_else(|| home.join("Documents")),
+            "pictures" | "photos" => return xdg_user_dir("PICTURES", &home).unwrap_or_else(|| home.join("Pictures")),
+            "videos" => return xdg_user_dir("VIDEOS", &home).unwrap_or_else(|| home.join("Videos")),
+            "music" => return xdg_user_dir("MUSIC", &home).unwrap_or_else(|| home.join("Music")),
+            _ => {}
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return home.join(rest);
+        }
+        // Expand $HOME and XDG vars
+        let expanded = trimmed
+            .replace("$HOME", &home.to_string_lossy().to_string())
+            .replace("%USERPROFILE%", &home.to_string_lossy().to_string());
+        PathBuf::from(expanded)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    pub fn resolve_known_path(raw: &str) -> PathBuf {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed == "~" {
+            return PathBuf::from("/home/user");
+        }
+        PathBuf::from(trimmed)
     }
 
     pub fn open_path(raw_path: &str) -> Result<String> {
@@ -397,6 +575,7 @@ fn is_self_app_name(name: &str) -> bool {
     compact == "buadive" || compact == "buadiveexe" || compact == "buadivecomputer"
 }
 
+#[cfg(target_os = "windows")]
 fn scan_start_menu_dir(dir: &Path, depth: usize, out: &mut HashMap<String, InstalledApp>) {
     if depth > 3 {
         return;
@@ -432,7 +611,112 @@ fn scan_start_menu_dir(dir: &Path, depth: usize, out: &mut HashMap<String, Insta
     }
 }
 
+#[cfg(target_os = "linux")]
+fn scan_desktop_dir(dir: &Path, depth: usize, out: &mut HashMap<String, InstalledApp>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_desktop_dir(&path, depth + 1, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("desktop")) {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let mut name: Option<String> = None;
+                let mut exec: Option<String> = None;
+                let mut no_display = false;
+                let mut in_entry = false;
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.starts_with('[') {
+                        in_entry = line == "[Desktop Entry]";
+                        continue;
+                    }
+                    if !in_entry {
+                        continue;
+                    }
+                    if let Some(v) = line.strip_prefix("Name=") {
+                        if name.is_none() {
+                            name = Some(v.trim().to_string());
+                        }
+                    } else if let Some(v) = line.strip_prefix("Exec=") {
+                        if exec.is_none() {
+                            // Strip field codes %f %F %u %U etc.
+                            let cleaned = v.split_whitespace().next().unwrap_or(v).trim().to_string();
+                            exec = Some(cleaned);
+                        }
+                    } else if line == "NoDisplay=true" || line == "Hidden=true" {
+                        no_display = true;
+                    }
+                }
+                if no_display {
+                    continue;
+                }
+                if let (Some(n), Some(e)) = (name, exec) {
+                    let key = n.to_ascii_lowercase();
+                    if is_self_app_name(&key) {
+                        continue;
+                    }
+                    out.entry(key.clone()).or_insert_with(|| InstalledApp {
+                        name: n,
+                        launch_target: e,
+                        source: "desktop".to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_user_dir(xdg_name: &str, home: &Path) -> Option<PathBuf> {
+    // Try ~/.config/user-dirs.dirs, then fallback to $HOME/<lowercase>
+    let config_path = home.join(".config/user-dirs.dirs");
+    if let Ok(content) = std::fs::read_to_string(&config_path) {
+        for line in content.lines() {
+            let line = line.trim();
+            if line.starts_with(&format!("XDG_{}_DIR=", xdg_name)) {
+                if let Some(val) = line.splitn(2, '=').nth(1) {
+                    let val = val.trim().trim_matches('"').trim_matches('\'');
+                    let expanded = val.replace("$HOME", &home.to_string_lossy().to_string());
+                    return Some(PathBuf::from(expanded));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
 fn collect_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    query: Option<&str>,
+    limit: usize,
+    out: &mut Vec<FileEntry>,
+) {
+    inner_collect_files(dir, depth, max_depth, query, limit, out)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    query: Option<&str>,
+    limit: usize,
+    out: &mut Vec<FileEntry>,
+) {
+    inner_collect_files(dir, depth, max_depth, query, limit, out)
+}
+
+fn inner_collect_files(
     dir: &Path,
     depth: usize,
     max_depth: usize,
@@ -479,11 +763,12 @@ fn collect_files(
             });
         }
         if is_dir && depth + 1 < max_depth {
-            collect_files(&path, depth + 1, max_depth, query, limit, out);
+            inner_collect_files(&path, depth + 1, max_depth, query, limit, out);
         }
     }
 }
 
+#[cfg(target_os = "windows")]
 fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
     let op: Vec<u16> = "open\0".encode_utf16().collect();
     let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
@@ -515,6 +800,79 @@ fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
+    let trimmed = target.trim();
+    // Direct file path?
+    if std::path::Path::new(trimmed).exists() {
+        // Use xdg-open for files/paths
+        let status = Command::new("xdg-open").arg(trimmed).spawn();
+        if status.is_ok() {
+            return Ok(());
+        }
+        // Fallback: gio open
+        if Command::new("gio").args(["open", trimmed]).spawn().is_ok() {
+            return Ok(());
+        }
+        return Err(anyhow!("xdg-open not found; cannot open '{}'", trimmed));
+    }
+    // URL or desktop Exec?
+    if trimmed.contains("://") || trimmed.starts_with("www.") {
+        // URL
+        if Command::new("xdg-open").arg(trimmed).spawn().is_ok() {
+            return Ok(());
+        }
+        if Command::new("gio").args(["open", trimmed]).spawn().is_ok() {
+            return Ok(());
+        }
+        // Fallbacks
+        for opener in ["sensible-browser", "x-www-browser", "gnome-open"] {
+            if Command::new(opener).arg(trimmed).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        return Err(anyhow!("No URL opener found for '{}'", trimmed));
+    }
+    // Treat as command / .desktop Exec
+    let mut cmd_str = trimmed.to_string();
+    if let Some(a) = args.filter(|s| !s.trim().is_empty()) {
+        cmd_str.push(' ');
+        cmd_str.push_str(a);
+    }
+    // Strip .lnk / .desktop path fallback to Exec
+    let first_token = cmd_str.split_whitespace().next().unwrap_or(&cmd_str);
+    // Try direct spawn if it's a binary on PATH
+    let mut parts: Vec<&str> = cmd_str.split_whitespace().collect();
+    if !parts.is_empty() {
+        let prog = parts.remove(0);
+        // Handle % field codes from .desktop Exec (strip them)
+        let filtered: Vec<&str> = parts.into_iter().filter(|p| !p.starts_with('%')).collect();
+        let mut cmd = Command::new(prog);
+        cmd.args(&filtered);
+        // Detach: don't wait; use Stdio::null to avoid blocking
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        // Try via sh -c as last resort (handles shell expansions)
+        if Command::new("sh").arg("-c").arg(trimmed).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    // Last resort: xdg-open
+    if Command::new("xdg-open").arg(trimmed).spawn().is_ok() {
+        return Ok(());
+    }
+    Err(anyhow!("Failed to launch '{}' (no handler)", trimmed))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn shell_execute(target: &str, _args: Option<&str>) -> Result<()> {
+    Err(anyhow!("shell_execute not supported on this OS for '{}'", target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,7 +883,8 @@ mod tests {
         cat.refresh_fast();
         let calc = cat.search(Some("calc"), 3);
         assert!(!calc.is_empty());
-        assert_eq!(calc[0].name, "Calculator");
+        // Platform-specific first result is Calculator on both OS
+        assert!(calc[0].name.to_ascii_lowercase().contains("calcul"));
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));

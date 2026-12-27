@@ -123,10 +123,28 @@ fn main() -> Result<()> {
         .init();
 
     // Ensure DPI awareness on Windows so UIA rects, BitBlt screenshots, and cursor overlay align 1:1!
+    #[cfg(target_os = "windows")]
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Hard requirement: X11 session (Xorg). Wayland disables global hotkeys, window
+        // enumeration, and absolute input injection without portals.
+        let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
+        let display = std::env::var("DISPLAY").is_ok();
+        if wayland && !display {
+            eprintln!(
+                "BUA Dive requires an X11 session (Xorg). Wayland is not yet supported.\n\
+                 At the login screen, choose \"Ubuntu on Xorg\" / \"GNOME on Xorg\"."
+            );
+            std::process::exit(1);
+        }
+        if !display {
+            eprintln!("Warning: DISPLAY not set. BUA Dive requires a running X11 session.");
+        }
     }
 
     let cli = Cli::parse();
@@ -138,6 +156,7 @@ fn main() -> Result<()> {
             return result;
         }
     }
+    #[cfg(target_os = "windows")]
     if matches!(&cli.command, None | Some(Commands::Gui)) {
         // Explorer creates a private console for console-subsystem executables.
         // Keep CLI output and any terminal the user actually launched from.

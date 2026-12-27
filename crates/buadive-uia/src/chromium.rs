@@ -1,4 +1,6 @@
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, SendMessageTimeoutW, OBJID_CLIENT, SMTO_ABORTIFHUNG,
     WM_GETOBJECT,
@@ -7,8 +9,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Chromium's internal screen-reader honeypot object ID (1).
 /// Querying WM_GETOBJECT with LPARAM(1) wakes up full renderer accessibility in Chrome, Edge,
 /// Brave, Electron, and WebView2 without requiring a browser restart.
+#[cfg(target_os = "windows")]
 const CHROMIUM_SCREEN_READER_HONEYPOT: isize = 1;
 
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn enum_child_wake_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     let mut class_buf = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut class_buf) } as usize;
@@ -24,6 +28,7 @@ unsafe extern "system" fn enum_child_wake_proc(hwnd: HWND, _lparam: LPARAM) -> B
     BOOL(1)
 }
 
+#[cfg(target_os = "windows")]
 fn ping_accessibility(hwnd: HWND) {
     if hwnd.0.is_null() {
         return;
@@ -52,6 +57,7 @@ fn ping_accessibility(hwnd: HWND) {
 }
 
 /// Wakes up Chromium/Electron/WebView2 accessibility if `hwnd` belongs to a Chromium-based window.
+#[cfg(target_os = "windows")]
 pub fn wake_chromium_accessibility(hwnd: HWND, class_name: &str, process_name: &str) {
     let proc_lower = process_name.to_ascii_lowercase();
     let is_chromium_like = class_name.contains("Chrome_WidgetWin")
@@ -75,3 +81,11 @@ pub fn wake_chromium_accessibility(hwnd: HWND, class_name: &str, process_name: &
         let _ = EnumChildWindows(hwnd, Some(enum_child_wake_proc), LPARAM(0));
     }
 }
+
+#[cfg(target_os = "linux")]
+pub fn wake_chromium_accessibility(_hwnd: isize, _class_name: &str, _process_name: &str) {
+    // No-op on Linux: AT-SPI does not need WM_GETOBJECT wake.
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn wake_chromium_accessibility(_hwnd: isize, _class_name: &str, _process_name: &str) {}

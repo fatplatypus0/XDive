@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+  if ! command -v at-spi-bus-launcher >/dev/null 2>&1; then
+    echo "Warning: at-spi2-core not found. Run: sudo apt install at-spi2-core"
+  fi
+  if command -v gsettings >/dev/null 2>&1 && [ -n "${SUDO_USER:-}" ]; then
+    sudo -u "$SUDO_USER" gsettings set org.gnome.desktop.interface toolkit-accessibility true || true
+  elif command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.interface toolkit-accessibility true || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache /usr/share/icons/hicolor || true
+  fi
+fi
+#DEBHELPER#

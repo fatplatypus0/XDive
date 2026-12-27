@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=BUA Dive
+Comment=Ultra Fast Computer Use Agent — speak while it works, steer mid-task
+Exec=buadive
+Icon=buadive
+Terminal=false
+Type=Application
+Categories=Utility;Development;
+StartupNotify=true
+Keywords=ai;agent;automation;computer-use;
+StartupWMClass=Buadive
+Actions=Voice;
+
+[Desktop Action Voice]
+Name=Start Voice
+Exec=buadive --voice

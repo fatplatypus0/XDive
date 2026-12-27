@@ -13,16 +13,57 @@ const FILES: [(&str, &str, u64, &str); 4] = [
     (MODEL, "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf", 295793568, "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
 ];
 
+#[cfg(target_os = "windows")]
 pub fn folder() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local application folder")?)
         .join("BUADive-Computer").join("voice-0.6"))
 }
 
+#[cfg(target_os = "linux")]
+pub fn folder() -> Result<PathBuf> {
+    let base = dirs::data_dir().or_else(|| dirs::config_dir()).context("Missing XDG data dir")?;
+    Ok(base.join("BUADive-Computer").join("voice-0.6"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn folder() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| std::env::temp_dir().into_os_string())).join("BUADive-Computer").join("voice-0.6"))
+}
+
+#[cfg(target_os = "windows")]
 pub fn models_folder() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local application folder")?)
         .join("BUADive-Computer").join("models"))
 }
 
+#[cfg(target_os = "linux")]
+pub fn models_folder() -> Result<PathBuf> {
+    let base = dirs::data_dir().or_else(|| dirs::config_dir()).context("Missing XDG data dir")?;
+    Ok(base.join("BUADive-Computer").join("models"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn models_folder() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::temp_dir()).join("BUADive-Computer").join("models"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
+    cfg.enabled = true;
+    cfg.transcribe_dll_path = dir.join("transcribe.dll").to_string_lossy().into_owned();
+    cfg.stt_model_path = dir.join(MODEL).to_string_lossy().into_owned();
+    cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
+}
+
+#[cfg(target_os = "linux")]
+pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
+    cfg.enabled = true;
+    cfg.transcribe_dll_path = dir.join("libtranscribe.so").to_string_lossy().into_owned();
+    cfg.stt_model_path = dir.join(MODEL).to_string_lossy().into_owned();
+    cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn configure(cfg: &mut VoiceConfig, dir: &Path) {
     cfg.enabled = true;
     cfg.transcribe_dll_path = dir.join("transcribe.dll").to_string_lossy().into_owned();

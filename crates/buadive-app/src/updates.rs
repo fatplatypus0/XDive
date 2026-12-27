@@ -49,7 +49,7 @@ fn candidate(rel: Release) -> Result<Option<Candidate>> {
         .assets
         .into_iter()
         .find(|a| a.name == ASSET)
-        .context("Release has no Windows installer")?;
+        .with_context(|| format!("Release has no installer for this platform (expected {ASSET})"))?;
     ensure!(
         (1..=LIMIT).contains(&asset.size),
         "Unexpected installer size"
@@ -198,11 +198,12 @@ fn stable_upgrades_require_matching_asset_and_digest() -> Result<()> {
     assert!(candidate(release("v0.0.1"))?.is_none());
     assert!(candidate(release("v99.0.0-beta.1"))?.is_none());
     assert!(candidate(release(env!("CARGO_PKG_VERSION")))?.is_none());
+    let url_suffix = format!("/v99.0.0/{ASSET}");
     assert!(
         candidate(release("v99.0.0"))?
             .unwrap()
             .url
-            .ends_with("/v99.0.0/BUA-Dive-Setup.exe")
+            .ends_with(&url_suffix)
     );
     let mut bad = release("v99.0.0");
     bad.assets[0].digest = None;

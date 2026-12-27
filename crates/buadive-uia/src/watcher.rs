@@ -6,8 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HWND;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, EVENT_OBJECT_FOCUS,
     EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
@@ -58,16 +62,17 @@ enum RawWinSignal {
     FocusChanged,
 }
 
+#[cfg(target_os = "windows")]
 static HOOK_TX: OnceLock<parking_lot::Mutex<Option<mpsc::Sender<RawWinSignal>>>> = OnceLock::new();
+#[cfg(target_os = "windows")]
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
 fn hook_tx_slot() -> &'static parking_lot::Mutex<Option<mpsc::Sender<RawWinSignal>>> {
     HOOK_TX.get_or_init(|| parking_lot::Mutex::new(None))
 }
 
-/// Asynchronous out-of-context WinEvent callback (`WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS`).
-/// Never blocks other Windows processes, never injects DLLs, never hooks our own GUI process,
-/// and never makes synchronous COM/UIA calls inside the callback!
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -104,6 +109,7 @@ pub struct UiaEventWatcher {
     signal: UiaChangeSignal,
 }
 
+#[cfg(target_os = "windows")]
 impl UiaEventWatcher {
     pub fn start(
         uia: UiaEngine,
@@ -253,11 +259,138 @@ impl UiaEventWatcher {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl UiaEventWatcher {
+    pub fn start(
+        uia: UiaEngine,
+        hub: SteeringHub,
+        debounce_ms: u64,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        let active_task = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let signal = UiaChangeSignal::new();
+
+        // Linux: poll _NET_ACTIVE_WINDOW + AT-SPI focus via X11 PropertyNotify.
+        // Phase 1 stub: lightweight poller that notifies on foreground snapshot changes.
+        let active_poll = Arc::clone(&active_task);
+        let shutdown_poll = Arc::clone(&shutdown);
+        let signal_poll = signal.clone();
+        // Need channel for coalescing; reuse mpsc
+        let (sig_tx, sig_rx) = mpsc::channel::<RawWinSignal>();
+        let _hub_poll = hub.clone();
+
+        // Poller thread: checks foreground window every 120ms and sends ForegroundChanged
+        let poll_interval = Duration::from_millis(200);
+        std::thread::Builder::new()
+            .name("buadive-x11-poller".into())
+            .spawn(move || {
+                let mut last_window: Option<(isize, String)> = None;
+                while !shutdown_poll.load(Ordering::Relaxed) {
+                    if active_poll.load(Ordering::Relaxed) {
+                        // Lightweight probe: call UiaEngine::capture_foreground via runtime if available
+                        // Phase 1 stub just ticks; real impl will check _NET_ACTIVE_WINDOW
+                        let curr_probe = runtime.block_on(async {
+                            // Use a tiny snapshot probe; ignore errors
+                            let _ = &uia;
+                            None::<(isize, String)>
+                        });
+                        if let Some((hwnd, title)) = curr_probe {
+                            let changed = last_window.as_ref().map_or(true, |(ph, pt)| *ph != hwnd || *pt != title);
+                            if changed {
+                                last_window = Some((hwnd, title));
+                                let _ = sig_tx.send(RawWinSignal::ForegroundChanged);
+                                signal_poll.notify_change();
+                            }
+                        }
+                    }
+                    std::thread::sleep(poll_interval);
+                }
+            })?;
+
+        // Debouncer thread: mirrors Windows debouncer but uses X11 poller channel
+        let active_deb = Arc::clone(&active_task);
+        let shutdown_deb = Arc::clone(&shutdown);
+        let signal_deb = signal.clone();
+        std::thread::Builder::new()
+            .name("buadive-uia-debouncer".into())
+            .spawn(move || {
+                let mut last_snap: Option<UiSnapshot> = None;
+                let debounce = Duration::from_millis(debounce_ms.clamp(80, 350));
+                while !shutdown_deb.load(Ordering::Relaxed) {
+                    let _first = match sig_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(s) => s,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    signal_deb.notify_change();
+                    if !active_deb.load(Ordering::Relaxed) {
+                        while sig_rx.try_recv().is_ok() {}
+                        last_snap = None;
+                        continue;
+                    }
+                    let deadline = Instant::now() + debounce;
+                    while Instant::now() < deadline {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if sig_rx.recv_timeout(rem).is_err() {
+                            break;
+                        }
+                    }
+                    if !active_deb.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Ok(curr) = runtime.block_on(uia.capture_foreground(55, true)) {
+                        if curr.window.process_name.eq_ignore_ascii_case("buadive") {
+                            continue;
+                        }
+                        let diff = last_snap.as_ref().and_then(|prev| curr.diff_from(prev));
+                        last_snap = Some(curr);
+                        if let Some(d) = diff {
+                            signal_deb.notify_change();
+                            hub.send(SteerEvent::dom_change(d));
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            active_task,
+            shutdown,
+            signal,
+        })
+    }
+
+    pub fn set_task_active(&self, active: bool) {
+        self.active_task.store(active, Ordering::SeqCst);
+    }
+
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active_task)
+    }
+
+    pub fn change_signal(&self) -> UiaChangeSignal {
+        self.signal.clone()
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+impl UiaEventWatcher {
+    pub fn start(_uia: UiaEngine, _hub: SteeringHub, _debounce_ms: u64, _runtime: tokio::runtime::Handle) -> Result<Self> {
+        anyhow::bail!("UiaEventWatcher not supported on this OS")
+    }
+    pub fn set_task_active(&self, _active: bool) {}
+    pub fn active_flag(&self) -> Arc<AtomicBool> { Arc::new(AtomicBool::new(false)) }
+    pub fn change_signal(&self) -> UiaChangeSignal { UiaChangeSignal::new() }
+}
+
 impl Drop for UiaEventWatcher {
     fn drop(&mut self) {
         self.active_task.store(false, Ordering::SeqCst);
         self.shutdown.store(true, Ordering::SeqCst);
-        HOOK_ACTIVE.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        {
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+        }
     }
 }
 

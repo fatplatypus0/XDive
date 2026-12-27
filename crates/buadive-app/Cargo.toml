@@ -36,6 +36,34 @@ semver = "1"
 sha2 = "0.10"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 
+[target.'cfg(target_os="linux")'.dependencies]
+x11rb.workspace = true
+atspi.workspace = true
+xdg.workspace = true
+dirs.workspace = true
+
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 winresource = "0.1"
+
+[package.metadata.deb]
+maintainer = "Ali Sharjeel <ali@buadive.com>"
+copyright = "2026, Ali Sharjeel (MIT)"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+Ultra Fast Computer Use Agent for Linux (X11). \
+Speak while it works, steer mid-task, and watch every move through a \
+compact Dynamic Notch and companion observability app. Needs an X11 \
+session (Xorg) — Wayland is not yet supported. Accessibility via AT-SPI2 \
+(at-spi2-core)."""
+depends = "libasound2, libxcb1, libx11-6, libxtst6, libxfixes3, libxrandr2, libxinerama1, libatspi2.0-0, libxss1, libglib2.0-0, libgtk-3-0, xdg-utils, ca-certificates, libssl3"
+recommends = "at-spi2-core, xclip, picom"
+suggests = "gnome-calculator, nautilus, chromium-browser | google-chrome-stable"
+section = "utils"
+priority = "optional"
+assets = [
+  ["target/release/buadive", "usr/bin/buadive", "755"],
+  ["assets/logo.png", "usr/share/icons/hicolor/256x256/apps/buadive.png", "644"],
+  ["debian/buadive.desktop", "usr/share/applications/buadive.desktop", "644"],
+  ["README.md", "usr/share/doc/buadive/README", "644"]
+]

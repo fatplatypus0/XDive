@@ -29,6 +29,7 @@ fn guide(kind: &ProviderKind) -> Option<&'static str> {
     })
 }
 
+#[cfg(target_os = "windows")]
 async fn winget(id: &str) -> Result<()> {
     let Some(path) = resolve_executable("winget") else {
         AppCatalog::open_url("https://apps.microsoft.com/detail/9nblggh4nns1")?;
@@ -58,6 +59,44 @@ async fn winget(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+async fn apt_install(package: &str) -> Result<()> {
+    // Try pkexec -> sudo -> apt-get. Respect non-interactive containers.
+    let candidates: &[&[&str]] = &[
+        &["pkexec", "apt", "install", "-y", package],
+        &["sudo", "apt", "install", "-y", package],
+        &["apt-get", "install", "-y", package],
+    ];
+    let mut last_err: Option<anyhow::Error> = None;
+    for cmd in candidates {
+        if resolve_executable(cmd[0]).is_none() && !std::path::Path::new(&format!("/usr/bin/{}", cmd[0])).exists() && cmd[0] != "apt-get" {
+            continue;
+        }
+        let prog = cmd[0];
+        let args = &cmd[1..];
+        tracing::info!("Trying apt install via: {} {}", prog, args.join(" "));
+        let res = tokio::process::Command::new(prog).args(args).status().await;
+        match res {
+            Ok(st) if st.success() => return Ok(()),
+            Ok(st) => last_err = Some(anyhow::anyhow!("{} failed: {st}", prog)),
+            Err(e) => last_err = Some(e.into()),
+        }
+        // Only try first available privilege escalation; don't cascade blindly.
+        break;
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("apt install failed for {package}")))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+async fn winget(_id: &str) -> Result<()> {
+    anyhow::bail!("Package manager not supported on this OS")
+}
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+async fn apt_install(_package: &str) -> Result<()> {
+    anyhow::bail!("apt not supported on this OS")
+}
+
+#[cfg(target_os = "windows")]
 pub async fn speech_runtime() -> Result<()> {
     let system = std::path::PathBuf::from(
         std::env::var_os("SystemRoot").context("Missing Windows directory")?,
@@ -77,16 +116,69 @@ pub async fn speech_runtime() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub async fn speech_runtime() -> Result<()> {
+    // Check ALSA + PulseAudio shared libs; warn but don't auto-install in stub.
+    let needed = ["libasound.so.2", "libpulse.so.0"];
+    let missing: Vec<&str> = needed
+        .iter()
+        .copied()
+        .filter(|lib| {
+            // Check common ld paths; fall back to ldconfig cache.
+            let paths = [format!("/usr/lib/x86_64-linux-gnu/{lib}"), format!("/usr/lib/{lib}"), format!("/lib/x86_64-linux-gnu/{lib}")];
+            !paths.iter().any(|p| std::path::Path::new(p).exists())
+        })
+        .collect();
+    if !missing.is_empty() {
+        tracing::warn!(
+            "Missing audio libs {:?}. Install with: sudo apt install libasound2 libpulse0",
+            missing
+        );
+        // Phase 1 stub: don't fail hard; later phases can call apt_install("libasound2").
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub async fn speech_runtime() -> Result<()> {
+    Ok(())
+}
+
 pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core::Uuid>, logout: bool) -> Result<String> {
     ensure!(installed || !logout, "Provider not installed.");
     let command = command_for_provider(kind);
     if !installed {
         if let Some(id) = package(kind) {
-            winget(id).await?;
+            #[cfg(target_os = "windows")]
+            {
+                winget(id).await?;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Map WinGet package id -> apt/ vendor install hint.
+                let apt_hint = match id {
+                    "OpenAI.Codex" => "Install Codex via: npm i -g @openai/codex  (or see https://github.com/openai/codex)",
+                    "Google.AntigravityCLI" => "Install Antigravity via: npm i -g @google/antigravity-cli (or see https://antigravity.google)",
+                    "Anthropic.ClaudeCode" => "Install Claude Code via: npm i -g @anthropic-ai/claude-code",
+                    "Anomaly.OpenCode" => "Install OpenCode via: npm i -g opencode",
+                    _ => "See provider docs",
+                };
+                // Phase 1 stub: don't auto-apt; show guide and try xdg-open.
+                if let Some(url) = guide(kind) {
+                    let _ = AppCatalog::open_url(url);
+                }
+                anyhow::bail!("Provider not installed. {apt_hint}");
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            {
+                anyhow::bail!("Unsupported OS for auto-install");
+            }
+            #[cfg(target_os = "windows")]
             ensure!(
                 resolve_executable(command).is_some(),
                 "Installed. Restart BUA Dive to refresh the Windows path."
             );
+            #[cfg(target_os = "windows")]
             return Ok(format!(
                 "{} installed. Choose Sign in to connect your account.",
                 kind.short_name()
@@ -104,8 +196,21 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     let mut cmd = spawn_cli_command(&path, &args);
     // The vendor owns the interactive OAuth browser/device flow. Never put
     // tokens in the UI, command line, trace, or the parent process environment.
-    cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?)
-        .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+    #[cfg(target_os = "windows")]
+    {
+        cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?)
+            .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?);
+        // On Linux, spawn detached terminal if available (xdg-terminal-exec / gnome-terminal).
+        // Phase 1 keeps plain spawn; later phases can try `xdg-open` for OAuth URL.
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?);
+    }
     let mut child = cmd.spawn().context("Could not open the provider window")?;
     // OAuth may have completed while the CLI is still waiting for its terminal to close.
     let status = loop {

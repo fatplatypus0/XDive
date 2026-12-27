@@ -19,3 +19,8 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 windows.workspace = true
+
+[target.'cfg(target_os="linux")'.dependencies]
+x11rb.workspace = true
+xdg.workspace = true
+dirs.workspace = true
