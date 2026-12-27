@@ -133,17 +133,29 @@ fn main() -> Result<()> {
     {
         // Hard requirement: X11 session (Xorg). Wayland disables global hotkeys, window
         // enumeration, and absolute input injection without portals.
-        let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").is_ok();
         let display = std::env::var("DISPLAY").is_ok();
-        if wayland && !display {
+        let xdg_session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default().to_ascii_lowercase();
+        let is_wayland_session = wayland_display || xdg_session_type == "wayland";
+        if is_wayland_session && !display {
             eprintln!(
                 "BUA Dive requires an X11 session (Xorg). Wayland is not yet supported.\n\
-                 At the login screen, choose \"Ubuntu on Xorg\" / \"GNOME on Xorg\"."
+                 At the login screen, choose \"Ubuntu on Xorg\" / \"GNOME on Xorg\".\n\
+                 Detected: WAYLAND_DISPLAY={wayland_display:?}, XDG_SESSION_TYPE={xdg_session_type:?}, DISPLAY missing.\n\
+                 If you are on XWayland, ensure DISPLAY is set (e.g. :0) and start BUA Dive from an X11 terminal."
             );
             std::process::exit(1);
         }
+        if is_wayland_session && display {
+            eprintln!(
+                "Warning: Wayland session detected (XDG_SESSION_TYPE={} WAYLAND_DISPLAY={}). BUA Dive runs best on pure Xorg.\n\
+                 XWayland may work for window enumeration but global hotkey (XGrabKey) and some AT-SPI features can fail.\n\
+                 For best results, at login choose \"Ubuntu on Xorg\".",
+                xdg_session_type, if wayland_display { "set" } else { "unset" }
+            );
+        }
         if !display {
-            eprintln!("Warning: DISPLAY not set. BUA Dive requires a running X11 session.");
+            eprintln!("Warning: DISPLAY not set. BUA Dive requires a running X11 session (Xorg).");
         }
     }
 
