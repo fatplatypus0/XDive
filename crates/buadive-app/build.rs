@@ -8,6 +8,7 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let logo = image::open(source).unwrap().thumbnail(256, 256).into_rgba8();
     std::fs::write(out.join("logo.rgba"), logo.as_raw()).unwrap();
+    #[cfg(windows)]
     if target_os == "windows" {
         let ico = out.join("buadive.ico");
         logo.save(&ico).unwrap();
