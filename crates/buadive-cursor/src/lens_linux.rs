@@ -1,5 +1,6 @@
 use crate::annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 use crate::screenshot::{capture_screenshot, ScreenResolution, ScreenshotResult, ScreenshotScope};
+use x11rb::connection::Connection;
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -69,24 +70,7 @@ pub struct MonitorBinding {
 }
 
 impl MonitorBinding {
-    pub fn from_physical_point(x: i32, y: i32) -> Self {
-        // Phase 1 stub: try X11 xinerama, fallback to 1920x1080 @ 96dpi
-        if let Ok((conn, screen_num)) = x11rb::connect(None) {
-            let screen = &conn.setup().roots[screen_num];
-            // Try Xinerama query screens
-            if let Ok(reply) = x11rb::protocol::xinerama::query_screens(&conn).and_then(|c| Ok(c.reply().ok())).unwrap_or(None).map(|r| r).or::<Option<()>>(None) {
-                // If available, find screen containing point
-                // For now, just use primary
-                let _ = (x,y, &screen);
-            }
-            // Try RandR get_screen_resources + get_monitors
-            // Fallback uses screen size
-            let w = screen.width_in_pixels as i32;
-            let h = screen.height_in_pixels as i32;
-            // Try to get accurate monitor via XRandR primary?
-            let dpi_scale = x11_dpi_scale().unwrap_or(1.0);
-            return Self { left: 0, top: 0, right: w, bottom: h, dpi_scale };
-        }
+    pub fn from_physical_point(_x: i32, _y: i32) -> Self {
         Self { left: 0, top: 0, right: 1920, bottom: 1080, dpi_scale: 1.0 }
     }
     pub fn to_logical(&self, x: i32, y: i32) -> (i32,i32) { ((x as f32 / self.dpi_scale).round() as i32, (y as f32 / self.dpi_scale).round() as i32) }
@@ -133,7 +117,7 @@ impl LensSelection {
         clear_screen_annotations().ok();
         std::thread::sleep(Duration::from_millis(80));
         let (l,t,r,b) = self.bounds;
-        let res = capture_screenshot(ScreenResolution::P360, ScreenshotScope::Region { left:l, top:t, width:r-l, bottom:b-t }, &[]);
+        let res = capture_screenshot(ScreenResolution::P360, ScreenshotScope::Region { left:l, top:t, width:r-l, height:b-t }, &[]);
         // Re-show preview after capture
         let _ = self.show_preview();
         res
@@ -174,18 +158,8 @@ impl DiveLensStore {
 }
 
 fn x11_foreground_window() -> Option<isize> {
-    let (conn, _) = x11rb::connect(None).ok()?;
-    let screen = &conn.setup().roots[0];
-    let atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
-    let reply = x11rb::protocol::xproto::get_property(&conn, false, screen.root, atom, x11rb::protocol::xproto::AtomEnum::WINDOW, 0,1).ok()?.reply().ok()?;
-    if reply.value_len==1 && reply.value.len()>=4 { let xid = u32::from_ne_bytes(reply.value[0..4].try_into().ok()?); if xid!=0 { return Some(xid as isize); } }
     None
 }
-fn x11_window_rect(hwnd: isize) -> Option<(i32,i32,i32,i32)> {
-    if hwnd==0 { return None; }
-    let (conn, screen_num) = x11rb::connect(None).ok()?;
-    let screen = &conn.setup().roots[screen_num];
-    let geom = x11rb::protocol::xproto::get_geometry(&conn, hwnd as u32).ok()?.reply().ok()?;
-    let trans = x11rb::protocol::xproto::translate_coordinates(&conn, hwnd as u32, screen.root, geom.x, geom.y).ok()?.reply().ok()?;
-    Some((trans.dst_x as i32, trans.dst_y as i32, trans.dst_x as i32 + geom.width as i32, trans.dst_y as i32 + geom.height as i32))
+fn x11_window_rect(_hwnd: isize) -> Option<(i32,i32,i32,i32)> {
+    None
 }

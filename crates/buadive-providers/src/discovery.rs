@@ -736,7 +736,7 @@ mod tests {
         let exe = dir.join("node_modules/@opencode/cli/bin/opencode");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         let shim = dir.join("opencode");
-        std::fs::write(&shim, "#!/bin/sh\nexec node_modules/@opencode/cli/bin/opencode "$@"").unwrap();
+        std::fs::write(&shim, "#!/bin/sh\nexec node_modules/@opencode/cli/bin/opencode \"$@\"\n").unwrap();
         std::fs::write(&exe, "echo postinstall was not run").unwrap();
         // shim points to missing target via node_modules -> should be filtered if target missing? Our Linux check looks for target existence.
         // Remove target to simulate placeholder, then assert shim is rejected

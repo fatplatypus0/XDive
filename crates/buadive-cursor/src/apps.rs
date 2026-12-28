@@ -840,7 +840,7 @@ fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
         cmd_str.push_str(a);
     }
     // Strip .lnk / .desktop path fallback to Exec
-    let first_token = cmd_str.split_whitespace().next().unwrap_or(&cmd_str);
+    let _first_token = cmd_str.split_whitespace().next().unwrap_or(&cmd_str);
     // Try direct spawn if it's a binary on PATH
     let mut parts: Vec<&str> = cmd_str.split_whitespace().collect();
     if !parts.is_empty() {

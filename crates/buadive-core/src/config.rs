@@ -375,6 +375,7 @@ impl Default for VoiceConfig {
         };
         // Unused pack vars for future extension; kept for parity
         let _ = &pack;
+        let _ = &dll;
         let _ = &vad;
         let _ = &pack_runtime;
         let _ = &installed;

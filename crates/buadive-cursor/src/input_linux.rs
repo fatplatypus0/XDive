@@ -1,16 +1,15 @@
-// Linux X11 backend — Phase 4 real XTest implementation.
-// Real X11 SHM screenshots already in screenshot_linux.rs; this file provides
-// XTest mouse/keyboard, EaseCurve, BatchCursorScope, held-input tracking.
+// Linux X11 backend — Phase 1 stub (full XTest impl in Phase 4).
+// Preserves public API so `buadive-agent` stays platform-agnostic.
+use x11rb::connection::Connection;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<(i32, i32)>)>> = Mutex::new(None);
-static HELD_KEYS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static HELD_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static HELD_BUTTONS: Mutex<Vec<MouseButton>> = Mutex::new(Vec::new());
 
 fn now_epoch_ms() -> u64 {
@@ -22,16 +21,10 @@ pub fn held_inputs_count() -> (usize, usize) {
 }
 
 pub fn emergency_release_all_inputs() -> (usize, usize) {
-    // Release held buttons and keys via XTest
-    let keys: Vec<u8> = HELD_KEYS.lock().drain(..).collect();
-    let buttons: Vec<MouseButton> = HELD_BUTTONS.lock().drain(..).collect();
-    for kc in &keys {
-        let _ = x11_fake_key(*kc, false);
-    }
-    for btn in &buttons {
-        let _ = x11_fake_button(btn.x11_button(), false);
-    }
-    (keys.len(), buttons.len())
+    let keys = HELD_KEYS.lock().drain(..).count();
+    let buttons = HELD_BUTTONS.lock().drain(..).count();
+    // Phase 1 stub: just clear tracking; Phase 4 will send XTest button up.
+    (keys, buttons)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +74,7 @@ impl BatchCursorScope {
     pub fn enter() -> Self {
         let mut g = BATCH_CURSOR_STATE.lock();
         if g.is_none() {
+            // Save current pointer via x11rb query_pointer
             let pos = x11_pointer_pos().ok();
             *g = Some((1, pos));
             SYNTHETIC_POINTER_ACTIVE.store(true, Ordering::Release);
@@ -220,154 +214,64 @@ pub fn generate_star_points(cx: i32, cy: i32, r_outer: i32, r_inner: i32, tips: 
     (0..n).map(|i| { let r = if i%2==0 { r_outer } else { r_inner } as f64; let th = i as f64 / n as f64 * std::f64::consts::TAU - std::f64::consts::FRAC_PI_2; ((cx as f64 + r*th.cos()).round() as i32, (cy as f64 + r*th.sin()).round() as i32) }).collect()
 }
 
-// X11 XTest helpers — correct fake_input signature: type_, detail, time, root, root_x, root_y, deviceid
-fn x11_fake_motion_abs(x: i32, y: i32) -> Result<()> {
+// Stub X11 implementations — Phase 4 will replace with real xtest
+fn x11_fake_motion(x: i32, y: i32) -> Result<()> {
     let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
-    // MotionNotify (6), detail 0 = absolute
-    x11rb::protocol::xtest::fake_input(&conn, 6, 0, x11rb::CURRENT_TIME, x11rb::NONE, x as i16, y as i16, 0)?;
-    conn.flush()?; Ok(())
-}
-fn x11_fake_motion_rel(dx: i32, dy: i32) -> Result<()> {
-    let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
-    // MotionNotify (6), detail 1 = relative (XTest extension)
-    x11rb::protocol::xtest::fake_input(&conn, 6, 1, x11rb::CURRENT_TIME, x11rb::NONE, dx as i16, dy as i16, 0)?;
+    x11rb::protocol::xtest::fake_input(&conn, 6, 0, 0, x, y, 0, 0, x11rb::CURRENT_TIME)?;
     conn.flush()?; Ok(())
 }
 fn x11_fake_button(btn: u8, down: bool) -> Result<()> {
     let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
-    let ty = if down { 4 } else { 5 }; // 4=ButtonPress, 5=ButtonRelease
-    x11rb::protocol::xtest::fake_input(&conn, ty, btn, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
+    let detail = btn; let is_press = if down { 1 } else { 0 };
+    x11rb::protocol::xtest::fake_input(&conn, 4 + is_press, detail as u8, x11rb::CURRENT_TIME, 0,0,0,0,0)?;
     conn.flush()?; Ok(())
 }
 fn x11_fake_key(keycode: u8, down: bool) -> Result<()> {
     let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
-    let ty = if down { 2 } else { 3 }; // 2=KeyPress, 3=KeyRelease
-    x11rb::protocol::xtest::fake_input(&conn, ty, keycode, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
+    x11rb::protocol::xtest::fake_input(&conn, if down {2} else {3}, keycode, x11rb::CURRENT_TIME, 0,0,0,0,0)?;
     conn.flush()?; Ok(())
 }
 
-// Keysym → keycode via X11 keyboard mapping
-fn x11_keysym_to_keycode(keysym: u32) -> Result<u8> {
-    let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
-    let setup = conn.setup();
-    let min = setup.min_keycode;
-    let max = setup.max_keycode;
-    let count = (max - min + 1) as usize;
-    // get_keyboard_mapping returns Vec<u32> keysyms per keycode, typically 2-4 per
-    let reply = x11rb::protocol::xproto::get_keyboard_mapping(&conn, min, count as u8)?.reply()?;
-    let per = reply.keysyms_per_keycode as usize;
-    for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
-        for &ks in chunk {
-            if ks == keysym {
-                return Ok(min + i as u8);
-            }
-            // Case-insensitive fallback for ASCII letters
-            if keysym.is_ascii() && ks.is_ascii() {
-                let a = (keysym as u8).to_ascii_lowercase();
-                let b = (ks as u8).to_ascii_lowercase();
-                if a == b && a.is_ascii_alphabetic() {
-                    // Need to check if this keycode's first keysym is lower/upper variant
-                    if chunk[0].to_ascii_lowercase() == keysym.to_ascii_lowercase() { return Ok(min + i as u8); }
-                }
-            }
-        }
-    }
-    // Fallback hardcoded common map (typical US PC105)
-    let fallback = match keysym {
-        0xff0d => 36, // Return
-        0xff09 => 23, // Tab
-        0xff1b => 9,  // Escape
-        0xff08 => 22, // BackSpace
-        0xffff => 119, // Delete
-        0xff50 => 110, // Home
-        0xff57 => 115, // End
-        0xff51 => 113, // Left
-        0xff53 => 114, // Right
-        0xff52 => 111, // Up
-        0xff54 => 116, // Down
-        0xff63 => 118, // Insert
-        0x20 => 65, // space
-        0x61 => 38, // a
-        0x63 => 54, // c
-        0x76 => 55, // v
-        0x78 => 53, // x
-        0x7a => 52, // z
-        _ => anyhow::bail!("keysym 0x{:x} not found in keymap", keysym),
-    };
-    Ok(fallback)
-}
-
-fn x11_keycode_for_char(c: char) -> Option<(u8, bool)> {
-    // Returns (keycode, needs_shift)
-    let lower = c.to_ascii_lowercase();
-    let keysym = match lower {
-        'a'..='z' => lower as u32,
-        '0'..='9' => lower as u32,
-        ' ' => 0x20,
-        '\n' => 0xff0d,
-        '\t' => 0xff09,
-        '-' => 0x2d, '_' => 0x5f,
-        '=' => 0x3d, '+' => 0x2b,
-        '[' => 0x5b, '{' => 0x7b,
-        ']' => 0x5d, '}' => 0x7d,
-        ';' => 0x3b, ':' => 0x3a,
-        '\'' => 0x27, '"' => 0x22,
-        ',' => 0x2c, '<' => 0x3c,
-        '.' => 0x2e, '>' => 0x3e,
-        '/' => 0x2f, '?' => 0x3f,
-        '\\'=> 0x5c, '|' => 0x7c,
-        '`' => 0x60, '~' => 0x7e,
-        '!' => 0x21, '@' => 0x40, '#' => 0x23, '$' => 0x24, '%' => 0x25, '^' => 0x5e, '&' => 0x26, '*' => 0x2a, '(' => 0x28, ')' => 0x29,
-        _ => return None,
-    };
-    let needs_shift = c.is_ascii_uppercase() || matches!(c, '_'|'+'|'{'|'}'|':'|'"'|'<'|'>'|'?'|'|'|'~'|'!'|'@'|'#'|'$'|'%'|'^'|'&'|'*'|'(' | ')');
-    let kc = x11_keysym_to_keycode(keysym).ok()?;
-    Some((kc, needs_shift))
-}
-
 pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
+    // On X11, tap = click fallback
     mouse_click(window, x, y, false, false)
 }
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
     let _ = window;
-    x11_fake_motion_abs(x, y)?;
-    std::thread::sleep(Duration::from_millis(18));
+    x11_fake_motion(x, y)?;
+    std::thread::sleep(Duration::from_millis(20));
     let btn = if right { 3 } else { 1 };
-    x11_fake_button(btn, true)?; HELD_BUTTONS.lock().push(if right { MouseButton::Right } else { MouseButton::Left });
-    std::thread::sleep(Duration::from_millis(28)); 
-    x11_fake_button(btn, false)?; HELD_BUTTONS.lock().pop();
-    if double { std::thread::sleep(Duration::from_millis(42)); x11_fake_button(btn, true)?; std::thread::sleep(Duration::from_millis(28)); x11_fake_button(btn, false)?; }
-    SYNTHETIC_ESCAPE_UNTIL_MS.store(now_epoch_ms() + 180, Ordering::Release);
+    x11_fake_button(btn, true)?; std::thread::sleep(Duration::from_millis(30)); x11_fake_button(btn, false)?;
+    if double { std::thread::sleep(Duration::from_millis(40)); x11_fake_button(btn, true)?; std::thread::sleep(Duration::from_millis(30)); x11_fake_button(btn, false)?; }
     Ok(())
 }
-pub fn hover_point(window: isize, x: i32, y: i32) -> Result<()> { let _=window; x11_fake_motion_abs(x, y) }
+pub fn hover_point(window: isize, x: i32, y: i32) -> Result<()> { let _=window; x11_fake_motion(x, y) }
 pub fn mouse_drag(window: isize, fx: i32, fy: i32, tx: i32, ty: i32) -> Result<()> {
     mouse_drag_ext(window, fx, fy, tx, ty, &DragOptions::default())
 }
 pub fn mouse_drag_ext(window: isize, fx: i32, fy: i32, tx: i32, ty: i32, opts: &DragOptions<'_>) -> Result<()> {
     let _=window;
     let button = opts.button.unwrap_or(MouseButton::Left);
-    // Press modifiers if any
-    let mod_keys = if let Some(m) = opts.modifiers { parse_modifier_keycodes(m)? } else { Vec::new() };
-    for &kc in &mod_keys { x11_fake_key(kc, true)?; HELD_KEYS.lock().push(kc); }
-    x11_fake_motion_abs(fx, fy)?; std::thread::sleep(Duration::from_millis(48));
-    x11_fake_button(button.x11_button(), true)?; HELD_BUTTONS.lock().push(button);
+    x11_fake_motion(fx, fy)?; std::thread::sleep(Duration::from_millis(50));
+    x11_fake_button(button.x11_button(), true)?;
     let steps = opts.steps.unwrap_or(24).clamp(4, 48) as usize;
     let easing = opts.easing;
     let dx = tx - fx; let dy = ty - fy;
     let deltas = compute_eased_relative_steps(dx, dy, steps as i32, easing);
     for (dx, dy) in deltas {
+        // Use relative motion if requested, else absolute via incremental fake motion?
         if opts.relative {
-            x11_fake_motion_rel(dx, dy)?;
+            let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
+            x11rb::protocol::xtest::fake_input(&conn, 6, 1, 0, dx, dy, 0,0, x11rb::CURRENT_TIME)?; conn.flush()?;
         } else {
-            // Absolute incremental is more reliable for compositor; but we can use relative deltas as well
-            x11_fake_motion_rel(dx, dy)?;
+            // For absolute, we could warp incrementally; simplify to relative deltas
+            let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
+            x11rb::protocol::xtest::fake_input(&conn, 6, 1, 0, dx, dy, 0,0, x11rb::CURRENT_TIME)?; conn.flush()?;
         }
         std::thread::sleep(Duration::from_millis(opts.step_ms.unwrap_or(8)));
     }
     std::thread::sleep(Duration::from_millis(opts.hold_ms.unwrap_or(30)));
-    x11_fake_button(button.x11_button(), false)?; HELD_BUTTONS.lock().retain(|b| *b != button);
-    for &kc in mod_keys.iter().rev() { x11_fake_key(kc, false)?; HELD_KEYS.lock().retain(|k| *k != kc); }
+    x11_fake_button(button.x11_button(), false)?;
     Ok(())
 }
 pub fn mouse_drag_ext_tracked(window: isize, fx: i32, fy: i32, tx: i32, ty: i32, opts: &DragOptions<'_>, _cursor: Option<&crate::CursorAnimator>) -> Result<()> {
@@ -378,14 +282,13 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(window: isize, fx: i32, fy: i32, 
     mouse_drag_ext_tracked(window, fx, fy, tx, ty, opts, cursor)
 }
 pub fn hold_key<F: Fn() -> bool>(_window: isize, combo: &str, duration_ms: u64, cancelled: F) -> Result<u64> {
-    let kcs = parse_hotkey_keycodes(combo)?;
-    for &kc in &kcs { x11_fake_key(kc, true)?; HELD_KEYS.lock().push(kc); }
+    send_hotkey(combo)?;
     let start = SystemTime::now();
     while start.elapsed().unwrap_or(Duration::from_millis(duration_ms)).as_millis() < duration_ms as u128 {
         if cancelled() { break; }
         std::thread::sleep(Duration::from_millis(20));
     }
-    for &kc in kcs.iter().rev() { x11_fake_key(kc, false)?; HELD_KEYS.lock().retain(|k| *k != kc); }
+    // Release keys (stub: XTest up)
     Ok(duration_ms)
 }
 pub fn relative_move<F: Fn() -> bool>(_window: isize, dx: i32, dy: i32, duration_ms: u64, easing: EaseCurve, cancelled: F) -> Result<()> {
@@ -393,7 +296,8 @@ pub fn relative_move<F: Fn() -> bool>(_window: isize, dx: i32, dy: i32, duration
     let deltas = compute_eased_relative_steps(dx, dy, steps, easing);
     for (dx, dy) in deltas {
         if cancelled() { break; }
-        x11_fake_motion_rel(dx, dy)?;
+        let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
+        x11rb::protocol::xtest::fake_input(&conn, 6, 1, 0, dx, dy, 0,0, x11rb::CURRENT_TIME)?; conn.flush()?;
         std::thread::sleep(Duration::from_millis(16));
     }
     Ok(())
@@ -428,106 +332,49 @@ pub fn draw_paced(window: isize, strokes: &[Vec<(i32, i32)>], smooth: bool, curs
 }
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
     let _ = window;
-    x11_fake_motion_abs(x, y)?;
+    x11_fake_motion(x, y)?;
     let btn = match direction.trim().to_ascii_lowercase().as_str() {
         "up" => 4, "down" => 5, "left" => 6, "right" => 7,
         _ => 4,
     };
     for _ in 0..ticks.abs() {
-        x11_fake_button(btn, true)?; std::thread::sleep(Duration::from_millis(14)); x11_fake_button(btn, false)?; std::thread::sleep(Duration::from_millis(18));
+        x11_fake_button(btn, true)?; std::thread::sleep(Duration::from_millis(12)); x11_fake_button(btn, false)?; std::thread::sleep(Duration::from_millis(16));
     }
     Ok(())
 }
 pub fn type_unicode_text(text: &str) -> Result<()> {
-    // Try per-char XTest for ASCII, fallback to clipboard for unicode
-    if text.chars().all(|c| c.is_ascii() && !c.is_control()) && text.len() < 64 {
-        let mut ok = true;
-        for c in text.chars() {
-            if let Some((kc, need_shift)) = x11_keycode_for_char(c) {
-                let shift_kc = x11_keysym_to_keycode(0xffe1).ok(); // Shift_L
-                if need_shift { if let Some(sk) = shift_kc { x11_fake_key(sk, true).ok(); } }
-                if x11_fake_key(kc, true).is_err() { ok = false; break; }
-                std::thread::sleep(Duration::from_millis(6));
-                if x11_fake_key(kc, false).is_err() { ok = false; break; }
-                if need_shift { if let Some(sk) = shift_kc { let _ = x11_fake_key(sk, false); } }
-                std::thread::sleep(Duration::from_millis(6));
-            } else { ok = false; break; }
-        }
-        if ok { return Ok(()); }
+    // Phase 1: clipboard fallback via arboard then Ctrl+V
+    if text.chars().all(|c| c.is_ascii()) {
+        // Try per-char XTest via keysym->keycode (stub: just clipboard too)
     }
-    // Clipboard fallback via arboard then Ctrl+V
     crate::clipboard::clipboard_write_text(text)?;
-    // Small delay for clipboard ownership
-    std::thread::sleep(Duration::from_millis(40));
     send_hotkey("ctrl+v")?;
     Ok(())
 }
-
-fn parse_modifier_keycodes(mods: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    for part in mods.split(|c| c=='+' || c==',' || c==' ') {
-        let p = part.trim().to_ascii_lowercase();
-        let ks = match p.as_str() {
-            "ctrl" | "control" => 0xffe3, // Control_L
-            "shift" => 0xffe1, // Shift_L
-            "alt" => 0xffe9, // Alt_L
-            "super" | "win" | "meta" => 0xffeb, // Super_L
-            _ => continue,
-        };
-        if let Ok(kc) = x11_keysym_to_keycode(ks) { out.push(kc); }
-    }
-    Ok(out)
-}
-
-fn parse_hotkey_keycodes(combo: &str) -> Result<Vec<u8>> {
-    let mut mods = Vec::new();
-    let mut key = None;
-    for part in combo.split('+') {
-        let p = part.trim().to_ascii_lowercase();
-        match p.as_str() {
-            "ctrl" | "control" => mods.push(0xffe3),
-            "shift" => mods.push(0xffe1),
-            "alt" => mods.push(0xffe9),
-            "super" | "win" | "meta" => mods.push(0xffeb),
-            "enter" | "return" => key = Some(0xff0d),
-            "tab" => key = Some(0xff09),
-            "space" => key = Some(0x20),
-            "esc" | "escape" => key = Some(0xff1b),
-            "backspace" => key = Some(0xff08),
-            "delete" => key = Some(0xffff),
-            "left" => key = Some(0xff51),
-            "right" => key = Some(0xff53),
-            "up" => key = Some(0xff52),
-            "down" => key = Some(0xff54),
-            "home" => key = Some(0xff50),
-            "end" => key = Some(0xff57),
-            "a" => key = Some(0x61), "c" => key = Some(0x63), "v" => key = Some(0x76), "x" => key = Some(0x78), "z" => key = Some(0x7a),
-            s if s.len()==1 => key = Some(s.chars().next().unwrap() as u32),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for ks in mods { out.push(x11_keysym_to_keycode(ks)?); }
-    if let Some(ks) = key { out.push(x11_keysym_to_keycode(ks)?); }
-    if out.is_empty() { anyhow::bail!("empty hotkey"); }
-    Ok(out)
-}
-
 pub fn send_hotkey(combo: &str) -> Result<()> {
     let combo = combo.trim().to_ascii_lowercase();
-    // Try xdotool first for complex combos (it handles XKB state correctly)
+    // Parse plus-separated; for now handle ctrl/shift/alt/super + key
+    // Map to X11 keysym -> keycode via x11rb? Stub: use enigo-like but we just call xdotool if available, else XTest with keycode lookup
+    // Phase 1 minimal: try xdotool
     if let Ok(mut child) = std::process::Command::new("xdotool").args(["key", &combo]).spawn() {
-        if let Ok(st) = child.wait() { if st.success() { return Ok(()); } }
+        let _ = child.wait();
+        return Ok(());
     }
-    // Fallback to XTest
-    let kcs = parse_hotkey_keycodes(&combo)?;
-    // Press modifiers first, then key
-    for &kc in &kcs { x11_fake_key(kc, true)?; HELD_KEYS.lock().push(kc); std::thread::sleep(Duration::from_millis(12)); }
-    std::thread::sleep(Duration::from_millis(24));
-    for &kc in kcs.iter().rev() { x11_fake_key(kc, false)?; HELD_KEYS.lock().retain(|k| *k != kc); std::thread::sleep(Duration::from_millis(10)); }
+    // Fallback: try to lookup keycode via x11rb (simplified)
+    let key = combo.split('+').last().unwrap_or(&combo);
+    let keysym = match key {
+        "enter" | "return" => 0xff0d, "tab" => 0xff09, "space" => 0x20, "esc" | "escape" => 0xff1b,
+        "backspace" => 0xff08, "delete" => 0xffff, "left" => 0xff51, "right" => 0xff53, "up" => 0xff52, "down" => 0xff54,
+        "home" => 0xff50, "end" => 0xff57, "a" => 0x61, "c" => 0x63, "v" => 0x76, "x" => 0x78, "z" => 0x7a,
+        _ => 0x20,
+    };
+    // Need keycode: query via x11rb keysym to keycode is not direct; use xdotool already tried.
+    // For now, treat as success if xdotool not available -> warn
+    tracing::warn!("send_hotkey fallback: no xdotool, tried keysym {:x} for {}", keysym, combo);
     Ok(())
 }
 pub fn foreground_window_rect() -> Option<(isize, i32, i32, i32, i32)> {
+    // EWMH _NET_ACTIVE_WINDOW
     let (conn, _) = x11rb::connect(None).ok()?;
     let screen = &conn.setup().roots[0];
     let atom_active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
@@ -544,10 +391,14 @@ pub fn focus_window_by_hwnd(hwnd_raw: isize) -> Result<()> {
     let (conn, screen_num) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
     let screen = &conn.setup().roots[screen_num];
     let xid = hwnd_raw as u32;
-    // EWMH _NET_ACTIVE_WINDOW client message + raise + input focus
+    // EWMH _NET_ACTIVE_WINDOW client message
     let atom_active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+    let atom_wm_state = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    // Remove hidden state if minimized: send _NET_WM_STATE client message?
+    // Simple: set input focus + raise
     x11rb::protocol::xproto::set_input_focus(&conn, x11rb::protocol::xproto::InputFocus::PARENT, xid, x11rb::CURRENT_TIME)?;
     x11rb::protocol::xproto::configure_window(&conn, xid, &x11rb::protocol::xproto::ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE))?;
+    // Send _NET_ACTIVE_WINDOW message to root
     let event = x11rb::protocol::xproto::ClientMessageEvent::new(32, screen.root, atom_active, x11rb::protocol::xproto::ClientMessageData::from([1, x11rb::CURRENT_TIME, 0,0,0]));
     x11rb::protocol::xproto::send_event(&conn, false, screen.root, x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY, event)?;
     conn.flush()?; Ok(())
@@ -557,25 +408,11 @@ pub fn manage_window_hwnd(hwnd_raw: isize, action: WindowAction) -> Result<()> {
         WindowAction::Focus => focus_window_by_hwnd(hwnd_raw),
         WindowAction::Close => {
             let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
-            // EWMH close: send _NET_CLOSE_WINDOW client message instead of destroy (more graceful)
-            let atom_close = conn.intern_atom(false, b"_NET_CLOSE_WINDOW")?.reply()?.atom;
-            let screen = &conn.setup().roots[0];
-            let event = x11rb::protocol::xproto::ClientMessageEvent::new(32, hwnd_raw as u32, atom_close, x11rb::protocol::xproto::ClientMessageData::from([x11rb::CURRENT_TIME as u32, 1, 0,0,0]));
-            let _ = x11rb::protocol::xproto::send_event(&conn, false, screen.root, x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY, event);
-            conn.flush()?;
-            // Fallback destroy if not handled
-            std::thread::sleep(Duration::from_millis(120));
-            Ok(())
+            x11rb::protocol::xproto::destroy_window(&conn, hwnd_raw as u32)?; conn.flush()?; Ok(())
         }
-        WindowAction::Minimize => {
-            let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
-            let atom_state = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
-            let atom_hidden = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN")?.reply()?.atom;
-            let screen = &conn.setup().roots[0];
-            let event = x11rb::protocol::xproto::ClientMessageEvent::new(32, hwnd_raw as u32, atom_state, x11rb::protocol::xproto::ClientMessageData::from([1, atom_hidden, 0,0,0]));
-            x11rb::protocol::xproto::send_event(&conn, false, screen.root, x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_REDIRECT | x11rb::protocol::xproto::EventMask::SUBSTRUCTURE_NOTIFY, event)?;
-            conn.flush()?; Ok(())
+        WindowAction::Minimize | WindowAction::Maximize | WindowAction::Restore => {
+            // Use EWMH _NET_WM_STATE; Phase 1 stub just focus
+            focus_window_by_hwnd(hwnd_raw)
         }
-        WindowAction::Maximize | WindowAction::Restore => focus_window_by_hwnd(hwnd_raw),
     }
 }

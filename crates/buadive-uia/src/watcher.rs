@@ -3,7 +3,9 @@ use crate::types::UiSnapshot;
 use anyhow::Result;
 use buadive_core::{SteerEvent, SteeringHub};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc};
+#[cfg(target_os = "windows")]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -282,6 +284,8 @@ impl UiaEventWatcher {
 
         // Poller thread: checks foreground window every 120ms and sends ForegroundChanged
         let poll_interval = Duration::from_millis(200);
+        let runtime_poll = runtime.clone();
+        let uia_poll = uia.clone();
         std::thread::Builder::new()
             .name("buadive-x11-poller".into())
             .spawn(move || {
@@ -290,9 +294,9 @@ impl UiaEventWatcher {
                     if active_poll.load(Ordering::Relaxed) {
                         // Lightweight probe: call UiaEngine::capture_foreground via runtime if available
                         // Phase 1 stub just ticks; real impl will check _NET_ACTIVE_WINDOW
-                        let curr_probe = runtime.block_on(async {
+                        let curr_probe = runtime_poll.block_on(async {
                             // Use a tiny snapshot probe; ignore errors
-                            let _ = &uia;
+                            let _ = &uia_poll;
                             None::<(isize, String)>
                         });
                         if let Some((hwnd, title)) = curr_probe {
