@@ -1,6 +1,7 @@
 // Linux X11 overlay — Phase 4 real 32-bit ARGB override_redirect composited window.
 // Click-through via xfixes input shape, tiny-skia rendering same as Windows pearl cursor.
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 use anyhow::{anyhow, Context, Result};
 use buadive_core::SteeringHub;
 use fontdue::Font;
@@ -84,7 +85,7 @@ impl Motion {
 fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<()> {
     let font = inter(true);
     // Try to create X11 overlay window; fallback to headless if DISPLAY not set or xfixes missing
-    let (conn, screen_num, window, visual, depth) = match create_cursor_window() {
+    let (conn, _screen_num, window, visual, depth) = match create_cursor_window() {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("Cursor overlay: no X11 ARGB window, running headless: {e:#}");
@@ -359,7 +360,7 @@ fn present_layered_pixmap_x11(
     // Apply opacity via alpha scaling
     let alpha_scale = (opacity.clamp(0.,1.) * 255.) as u8;
     for chunk in src.chunks_exact(4) {
-        let r = chunk[0]; let g = chunk[1]; let b = chunk[2]; let a = ((chunk[3] as u16 * alpha_scale as u16 / 255) as u8);
+        let r = chunk[0]; let g = chunk[1]; let b = chunk[2]; let a = (chunk[3] as u16 * alpha_scale as u16 / 255) as u8;
         // Premultiplied BGRA
         bgra.push(b); bgra.push(g); bgra.push(r); bgra.push(a);
     }

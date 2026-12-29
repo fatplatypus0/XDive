@@ -26,9 +26,12 @@ pub enum AnnotationItem {
 impl AnnotationItem {
     pub fn compute_bounds(&self) -> (i32, i32, i32, i32) {
         match self {
-            AnnotationItem::Box { x, y, width, height, .. } => (*x, *y, *x+*width, *y+*height),
-            AnnotationItem::Circle { cx, cy, rx, ry, .. } => { let ry = ry.unwrap_or(*rx); (*cx-*rx, *cy-ry, *cx+*rx, *cy+ry) },
-            AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } => (*from_x.min(*to_x), *from_y.min(*to_y), *from_x.max(*to_x), *from_y.max(*to_y)),
+            AnnotationItem::Box { x, y, width, height, .. } => (*x, *y, *x + *width, *y + *height),
+            AnnotationItem::Circle { cx, cy, rx, ry, .. } => {
+                let ry_val = ry.unwrap_or(*rx);
+                (*cx - *rx, *cy - ry_val, *cx + *rx, *cy + ry_val)
+            },
+            AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } => ((*from_x).min(*to_x), (*from_y).min(*to_y), (*from_x).max(*to_x), (*from_y).max(*to_y)),
             AnnotationItem::Line { points, .. } => {
                 let mut l=i32::MAX; let mut t=i32::MAX; let mut r=i32::MIN; let mut b=i32::MIN;
                 for (x,y) in points { l=l.min(*x); t=t.min(*y); r=r.max(*x); b=b.max(*y); }
@@ -77,7 +80,7 @@ pub fn preview(items: &[AnnotationItem]) -> Vec<u8> {
 
 fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     // Try to create X11 full-screen ARGB window
-    let (conn, screen_num, window, gc, screen_w, screen_h) = match create_annotate_window() {
+    let (conn, _screen_num, window, gc, screen_w, screen_h) = match create_annotate_window() {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("Annotate overlay: no X11 window, headless mode: {e:#}");

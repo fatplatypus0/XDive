@@ -1,7 +1,6 @@
 use crate::annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 use crate::screenshot::{capture_screenshot, ScreenResolution, ScreenshotResult, ScreenshotScope};
-use x11rb::connection::Connection;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,7 +54,7 @@ impl LensGesture {
     pub fn to_preview_annotations(&self, color: &str) -> Vec<AnnotationItem> {
         match self {
             LensGesture::Point { x, y } => vec![AnnotationItem::Circle { cx:*x, cy:*y, rx:18, ry: Some(18), color: Some(color.into()), label: None }],
-            LensGesture::Circle { cx, cy, rx, ry, .. } => vec![AnnotationItem::Circle { cx:*cx, cy:*cy, rx:*rx, ry: *ry, color: Some(color.into()), label: None }],
+            LensGesture::Circle { cx, cy, rx, ry, .. } => vec![AnnotationItem::Circle { cx:*cx, cy:*cy, rx:*rx, ry: Some(*ry), color: Some(color.into()), label: None }],
             LensGesture::Box { left, top, right, bottom } => vec![AnnotationItem::Box { x:*left, y:*top, width:right-left, height:bottom-top, color: Some(color.into()), label: None, fill_alpha: Some(40) }],
             LensGesture::Arrow { from, to } => vec![AnnotationItem::Arrow { from_x:from.0, from_y:from.1, to_x:to.0, to_y:to.1, color: Some(color.into()), label: None }],
             LensGesture::MultiSelect { regions } => regions.iter().flat_map(|g| g.to_preview_annotations(color)).collect(),
@@ -134,7 +133,7 @@ pub fn classify_lens_stroke(points: &[(i32,i32)]) -> Option<LensGesture> {
     let cx = (min_x+max_x)/2; let cy=(min_y+max_y)/2; let avg_r = (w+h)/4;
     let mut circular = true;
     for (x,y) in points { let d = ((x-cx)*(x-cx)+(y-cy)*(y-cy)) as f64; let r = (avg_r*avg_r) as f64; if (d - r).abs() > r*0.6 { circular=false; break; } }
-    if circular && avg_r > 12 { return Some(LensGesture::Circle { cx, cy, rx: w/2, ry: Some(h/2), bounds: (min_x, min_y, max_x, max_y) }); }
+    if circular && avg_r > 12 { return Some(LensGesture::Circle { cx, cy, rx: w/2, ry: h/2, bounds: (min_x, min_y, max_x, max_y) }); }
     if w>24 && h>24 { return Some(LensGesture::Box { left:min_x, top:min_y, right:max_x, bottom:max_y }); }
     None
 }

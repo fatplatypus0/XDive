@@ -1,6 +1,7 @@
 // Linux X11 backend — Phase 1 stub (proper MIT-SHM + XGetImage impl in Phase 4).
 // Keeps types identical to Windows so `buadive-agent` stays platform-agnostic.
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use image::{ImageBuffer, Rgb, Rgba};
@@ -428,7 +429,7 @@ fn try_capture_bgra_shm(left: i32, top: i32, width: i32, height: i32) -> Result<
     let _detach_guard = DetachGuard { conn: &conn, seg };
 
     // Issue SHM GetImage: server writes directly into our shared segment
-    shm::get_image(&conn, root, left as i16, top as i16, width as u16, height as u16, u32::MAX, ImageFormat::Z_PIXMAP, seg, 0)?.reply().context("shm get_image reply failed")?;
+    shm::get_image(&conn, root, left as i16, top as i16, width as u16, height as u16, u32::MAX, 2u8, seg, 0)?.reply().context("shm get_image reply failed")?;
     // Data is now in shmaddr
     let slice = unsafe { std::slice::from_raw_parts(shmaddr as *const u8, size) };
     let mut bgra = Vec::with_capacity(size);

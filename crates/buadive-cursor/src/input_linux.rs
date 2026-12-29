@@ -1,6 +1,7 @@
 // Linux X11 backend — Phase 1 stub (full XTest impl in Phase 4).
 // Preserves public API so `buadive-agent` stays platform-agnostic.
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -217,18 +218,18 @@ pub fn generate_star_points(cx: i32, cy: i32, r_outer: i32, r_inner: i32, tips: 
 // Stub X11 implementations — Phase 4 will replace with real xtest
 fn x11_fake_motion(x: i32, y: i32) -> Result<()> {
     let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
-    x11rb::protocol::xtest::fake_input(&conn, 6, 0, 0, x, y, 0, 0, x11rb::CURRENT_TIME)?;
+    x11rb::protocol::xtest::fake_input(&conn, 6, 0, x11rb::CURRENT_TIME, x11rb::NONE, x as i16, y as i16, 0)?;
     conn.flush()?; Ok(())
 }
 fn x11_fake_button(btn: u8, down: bool) -> Result<()> {
     let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
     let detail = btn; let is_press = if down { 1 } else { 0 };
-    x11rb::protocol::xtest::fake_input(&conn, 4 + is_press, detail as u8, x11rb::CURRENT_TIME, 0,0,0,0,0)?;
+    x11rb::protocol::xtest::fake_input(&conn, 4 + is_press, detail, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
     conn.flush()?; Ok(())
 }
 fn x11_fake_key(keycode: u8, down: bool) -> Result<()> {
     let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11 connect: {e}"))?;
-    x11rb::protocol::xtest::fake_input(&conn, if down {2} else {3}, keycode, x11rb::CURRENT_TIME, 0,0,0,0,0)?;
+    x11rb::protocol::xtest::fake_input(&conn, if down {2} else {3}, keycode, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
     conn.flush()?; Ok(())
 }
 
@@ -262,11 +263,11 @@ pub fn mouse_drag_ext(window: isize, fx: i32, fy: i32, tx: i32, ty: i32, opts: &
         // Use relative motion if requested, else absolute via incremental fake motion?
         if opts.relative {
             let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
-            x11rb::protocol::xtest::fake_input(&conn, 6, 1, 0, dx, dy, 0,0, x11rb::CURRENT_TIME)?; conn.flush()?;
+            x11rb::protocol::xtest::fake_input(&conn, 6, 1, x11rb::CURRENT_TIME, x11rb::NONE, dx as i16, dy as i16, 0)?; conn.flush()?;
         } else {
             // For absolute, we could warp incrementally; simplify to relative deltas
             let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
-            x11rb::protocol::xtest::fake_input(&conn, 6, 1, 0, dx, dy, 0,0, x11rb::CURRENT_TIME)?; conn.flush()?;
+            x11rb::protocol::xtest::fake_input(&conn, 6, 1, x11rb::CURRENT_TIME, x11rb::NONE, dx as i16, dy as i16, 0)?; conn.flush()?;
         }
         std::thread::sleep(Duration::from_millis(opts.step_ms.unwrap_or(8)));
     }
@@ -297,7 +298,7 @@ pub fn relative_move<F: Fn() -> bool>(_window: isize, dx: i32, dy: i32, duration
     for (dx, dy) in deltas {
         if cancelled() { break; }
         let (conn, _) = x11rb::connect(None).map_err(|e| anyhow!("X11: {e}"))?;
-        x11rb::protocol::xtest::fake_input(&conn, 6, 1, 0, dx, dy, 0,0, x11rb::CURRENT_TIME)?; conn.flush()?;
+        x11rb::protocol::xtest::fake_input(&conn, 6, 1, x11rb::CURRENT_TIME, x11rb::NONE, dx as i16, dy as i16, 0)?; conn.flush()?;
         std::thread::sleep(Duration::from_millis(16));
     }
     Ok(())

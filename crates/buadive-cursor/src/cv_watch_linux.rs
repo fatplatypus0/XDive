@@ -1,5 +1,6 @@
 use crate::screenshot::capture_scaled_bgra;
 use x11rb::connection::Connection;
+use x11rb::protocol::xproto::ConnectionExt as _;
 use anyhow::{anyhow, Result};
 use std::time::{Duration, Instant};
 
